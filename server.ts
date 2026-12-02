@@ -1,0 +1,58 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'node:path';
+import fs from 'node:fs';
+import { createServer as createViteServer } from 'vite';
+import { getDb } from './src/server/db/client';
+import { runMigrations } from './src/server/db/migrations';
+import { seedInitialData } from './src/server/db/seed';
+import { startBackgroundScheduler } from './src/server/services/jobScheduler';
+import { createApiApp } from './src/server/app';
+
+async function bootstrap() {
+  const db = getDb();
+  runMigrations(db);
+  seedInitialData(db);
+  startBackgroundScheduler();
+
+  const app = createApiApp();
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      }),
+    );
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Nitosi server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to start Nitosi server:', err);
+  process.exit(1);
+});

@@ -1,0 +1,40 @@
+import { Router } from 'express';
+import { requireAuth } from '../middleware/auth';
+import { rateLimit } from '../middleware/rateLimit';
+import { createOrderSchema } from '../../shared/validation';
+import { createOrder, listCustomerOrders } from '../services/orderService';
+
+export const orderRouter = Router();
+
+const orderLimiter = rateLimit({ keyPrefix: 'order', windowMs: 60_000, maxRequests: 20 });
+
+orderRouter.get('/mine', requireAuth, (req, res) => {
+  const orders = listCustomerOrders(req.authUser!.id);
+  res.json({ orders });
+});
+
+orderRouter.post('/', requireAuth, orderLimiter, (req, res, next) => {
+  try {
+    const input = createOrderSchema.parse(req.body);
+    const order = createOrder(req.authUser!, {
+      businessId: input.businessId,
+      fulfilmentMethod: input.fulfilmentMethod,
+      deliveryArea: input.deliveryArea,
+      deliveryAddress: input.deliveryAddress,
+      deliveryInstructions: input.deliveryInstructions,
+      prescriptionReference: input.prescriptionReference,
+      customerPhone: input.customerPhone,
+      idempotencyKey: input.idempotencyKey,
+      intentId: input.intentId,
+      paymentProvider: input.paymentProvider,
+      items: input.items.map((i) => ({
+        menuItemId: i.menuItemId,
+        pharmacyProductId: i.pharmacyProductId,
+        quantity: i.quantity,
+      })),
+    });
+    res.status(201).json({ order });
+  } catch (err) {
+    next(err);
+  }
+});
