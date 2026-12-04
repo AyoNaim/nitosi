@@ -29,7 +29,7 @@ export function getMerchantBusiness(organisationId: string): {
     .get(organisationId) as { id: string } | undefined;
 
   if (!row) throw new NotFoundError('No business profile found for your organisation.');
-  const details = getBusinessBySlugOrId(row.id);
+  const details = getBusinessBySlugOrId(row.id, { includeUnverified: true });
   if (!details) throw new NotFoundError('Business profile unavailable.');
 
   const enqStats = db
@@ -91,7 +91,7 @@ export function updateMerchantBusinessProfile(
     return biz.id;
   });
 
-  return getBusinessBySlugOrId(bizId)!.business;
+  return getBusinessBySlugOrId(bizId, { includeUnverified: true })!.business;
 }
 
 export function updateMerchantBusinessHours(organisationId: string, hours: BusinessHour[]): BusinessSummary {
@@ -118,7 +118,7 @@ export function updateMerchantBusinessHours(organisationId: string, hours: Busin
     );
     return biz.id;
   });
-  return getBusinessBySlugOrId(bizId)!.business;
+  return getBusinessBySlugOrId(bizId, { includeUnverified: true })!.business;
 }
 
 export function upsertMerchantPharmacyProduct(
@@ -176,7 +176,7 @@ export function upsertMerchantPharmacyProduct(
       input.brand || '',
       input.genericName,
       input.description || input.notes || '',
-      '/src/assets/images/pharm_alafia_counter.jpg',
+      '/images/pharm_alafia_counter.jpg',
       input.strengthOrPack,
       input.category,
       input.requiresPharmacistReview ? 1 : 0,
@@ -230,6 +230,7 @@ export function updatePharmacyProductConfidence(
            updated_at = ?
        WHERE id = ?`,
     ).run(confidence, stockQuantity ?? null, confirmedAt, nowIso, productId);
+    rebuildSearchIndex(db);
   });
 }
 
@@ -272,7 +273,7 @@ export function createMerchantMenuItem(
       input.prepTimeMinutes,
       input.isAvailable ? 1 : 0,
       input.dietaryNote || null,
-      '/src/assets/images/menu_jollof_goat.jpg',
+      '/images/menu_jollof_goat.jpg',
       nowIso,
       nowIso,
     );
@@ -288,7 +289,7 @@ export function createMerchantMenuItem(
       prepTimeMinutes: input.prepTimeMinutes,
       isAvailable: input.isAvailable,
       dietaryNote: input.dietaryNote || null,
-      imageUrl: '/src/assets/images/menu_jollof_goat.jpg',
+      imageUrl: '/images/menu_jollof_goat.jpg',
     };
   });
 }
@@ -311,5 +312,6 @@ export function toggleMenuItemAvailability(organisationId: string, menuItemId: s
       new Date().toISOString(),
       menuItemId,
     );
+    rebuildSearchIndex(db);
   });
 }

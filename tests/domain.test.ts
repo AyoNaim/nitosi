@@ -8,6 +8,11 @@ import {
 } from '../src/shared/stateMachines';
 import { hashPassword, verifyPassword } from '../src/server/middleware/auth';
 import { normalizeSafeReturnRoute } from '../src/server/services/googleAuthService';
+import {
+  getActiveTrackingStepIndex,
+  getOrderTrackingStages,
+  isOrderTerminalForPolling,
+} from '../src/client/components/customer/OrderTrackingStepper';
 
 describe('Nítòsí Domain State Machines, Pricing & Assets', () => {
   it('enforces valid availability enquiry transitions', () => {
@@ -82,21 +87,52 @@ describe('Nítòsí Domain State Machines, Pricing & Assets', () => {
     expect(normalizeSafeReturnRoute('admin')).toBe('home');
   });
 
-  it('verifies all seeded photography assets exist on disk as valid JPEGs', () => {
+  it('maps OrderTrackingStepper stages accurately for pharmacy collection, delivery, and terminal orders', () => {
+    const pharmCollection = {
+      orderCategory: 'PHARMACY' as const,
+      fulfilmentMethod: 'COLLECTION' as const,
+      requiresPharmacistConfirmation: true,
+      requiresPrescriptionValidation: false,
+      status: 'AWAITING_PHARMACY_CONFIRMATION' as const,
+    };
+    const pharmStages = getOrderTrackingStages(pharmCollection);
+    expect(pharmStages.map((s) => s.label)).toEqual([
+      'Processing',
+      'Pharmacist Review',
+      'Preparing',
+      'Ready for Collection',
+      'Completed',
+    ]);
+    expect(getActiveTrackingStepIndex(pharmCollection)).toBe(1);
+    expect(
+      getActiveTrackingStepIndex({ ...pharmCollection, status: 'READY_FOR_COLLECTION' }),
+    ).toBe(3);
+    expect(getActiveTrackingStepIndex({ ...pharmCollection, status: 'DELIVERED' })).toBe(4);
+    expect(getActiveTrackingStepIndex({ ...pharmCollection, status: 'REJECTED' })).toBe(-1);
+
+    expect(isOrderTerminalForPolling('PROCESSING' as never)).toBe(false);
+    expect(isOrderTerminalForPolling('DELIVERED')).toBe(true);
+    expect(isOrderTerminalForPolling('PAYMENT_FAILED')).toBe(true);
+  });
+
+  it('verifies all seeded stock photography assets exist under public/images as valid JPEGs', () => {
     const seedSource = fs.readFileSync(path.resolve(process.cwd(), 'src/server/db/seed.ts'), 'utf8');
     const homeSource = fs.readFileSync(path.resolve(process.cwd(), 'src/client/components/home/HomePage.tsx'), 'utf8');
+    const attributionPath = path.resolve(process.cwd(), 'public/images/ATTRIBUTION.md');
+    expect(fs.existsSync(attributionPath)).toBe(true);
+
     const refs = new Set<string>();
     for (const src of [seedSource, homeSource]) {
-      const matches = src.matchAll(/\/src\/assets\/images\/[a-zA-Z0-9_-]+\.jpg/g);
+      const matches = src.matchAll(/\/images\/[a-zA-Z0-9_-]+\.jpg/g);
       for (const m of matches) refs.add(m[0]);
     }
     expect(refs.size).toBeGreaterThanOrEqual(21);
 
     for (const rel of refs) {
-      const absPath = path.resolve(process.cwd(), rel.slice(1));
+      const absPath = path.resolve(process.cwd(), 'public', rel.slice(1));
       expect(fs.existsSync(absPath)).toBe(true);
       const buf = fs.readFileSync(absPath);
-      expect(buf.length).toBeGreaterThan(1000);
+      expect(buf.length).toBeGreaterThan(3000);
       expect(buf[0]).toBe(0xff);
       expect(buf[1]).toBe(0xd8);
     }

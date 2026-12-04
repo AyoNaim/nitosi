@@ -185,6 +185,212 @@ export async function initializeOrderPayment(
   };
 }
 
+export const NIGERIAN_USSD_BANKS = [
+  { code: '058', label: 'GTBank', dialHint: '*737#' },
+  { code: '044', label: 'Access Bank', dialHint: '*901#' },
+  { code: '011', label: 'First Bank', dialHint: '*894#' },
+  { code: '033', label: 'UBA', dialHint: '*919#' },
+  { code: '057', label: 'Zenith Bank', dialHint: '*966#' },
+  { code: '050', label: 'Ecobank', dialHint: '*326#' },
+] as const;
+
+export interface UssdBankChargeResult {
+  provider: 'FLUTTERWAVE';
+  reference: string;
+  orderNumber: string;
+  amountKobo: number;
+  bankCode: string;
+  bankLabel: string;
+  mode: 'LIVE' | 'SANDBOX';
+  failed: boolean;
+  bankInstruction: string;
+  sandboxVerificationToken?: string;
+}
+
+export async function initializeUssdBankCharge(params: {
+  orderId: string;
+  customerId: string;
+  bankCode: string;
+  customerPhone: string;
+  customerEmail?: string | null;
+  customerName?: string;
+  fetchFn?: typeof fetch;
+}): Promise<UssdBankChargeResult> {
+  const db = getDb();
+  const bank = NIGERIAN_USSD_BANKS.find((b) => b.code === params.bankCode);
+  if (!bank) {
+    throw new ConflictError('Unsupported Nigerian bank USSD code.');
+  }
+
+  const order = db
+    .prepare(
+      `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
+              payment_provider, payment_reference
+       FROM orders WHERE id = ? LIMIT 1`,
+    )
+    .get(params.orderId) as
+    | {
+        id: string;
+        customer_id: string;
+        order_number: string;
+        total_kobo: number;
+        status: string;
+        payment_status: string;
+        payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
+        payment_reference: string;
+      }
+    | undefined;
+
+  if (!order) throw new NotFoundError('Order not found.');
+  if (order.customer_id !== params.customerId) {
+    throw new ForbiddenError('Cannot initialize USSD payment for another customer.');
+  }
+  if (order.payment_status === 'PAID') {
+    throw new ConflictError('Order is already paid.');
+  }
+
+  const paymentReference =
+    order.payment_provider === 'FLUTTERWAVE' && order.payment_status !== 'FAILED'
+      ? order.payment_reference
+      : `FLW-NIT-${crypto.randomInt(100000, 999999)}`;
+
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `UPDATE orders
+     SET payment_status = 'INITIALIZED',
+         payment_provider = 'FLUTTERWAVE',
+         payment_reference = ?,
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(paymentReference, nowIso, order.id);
+
+  db.prepare(
+    `UPDATE payments
+     SET status = 'INITIALIZED',
+         provider = 'FLUTTERWAVE',
+         reference = ?,
+         updated_at = ?
+     WHERE order_id = ?`,
+  ).run(paymentReference, nowIso, order.id);
+
+  const flwKey = process.env.FLW_SECRET_KEY?.trim();
+  const email = params.customerEmail?.trim() || '';
+  const fetchImpl = params.fetchFn || fetch;
+
+  if (flwKey && email.includes('@')) {
+    try {
+      const resp = await fetchImpl('https://api.flutterwave.com/v3/charges?type=ussd', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${flwKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          tx_ref: paymentReference,
+          account_bank: bank.code,
+          amount: Math.round(order.total_kobo / 100),
+          currency: 'NGN',
+          email,
+          phone_number: params.customerPhone,
+          fullname: params.customerName || 'Nitosi Customer',
+        }),
+      });
+
+      const json = (await resp.json().catch(() => ({}))) as {
+        status?: string;
+        message?: string;
+        meta?: { authorization?: { note?: string } };
+        data?: {
+          payment_code?: string;
+          meta?: { authorization?: { note?: string } };
+        };
+      };
+
+      const note =
+        json.meta?.authorization?.note ||
+        json.data?.meta?.authorization?.note ||
+        json.data?.payment_code ||
+        null;
+
+      if (resp.ok && json.status === 'success' && note) {
+        return {
+          provider: 'FLUTTERWAVE',
+          reference: paymentReference,
+          orderNumber: order.order_number,
+          amountKobo: order.total_kobo,
+          bankCode: bank.code,
+          bankLabel: bank.label,
+          mode: 'LIVE',
+          failed: false,
+          bankInstruction: note,
+        };
+      }
+
+      // Live gateway returned error: keep order unpaid and record failed attempt cleanly
+      db.prepare("UPDATE orders SET payment_status = 'FAILED', updated_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        order.id,
+      );
+      db.prepare("UPDATE payments SET status = 'FAILED', updated_at = ? WHERE order_id = ?").run(
+        new Date().toISOString(),
+        order.id,
+      );
+
+      return {
+        provider: 'FLUTTERWAVE',
+        reference: paymentReference,
+        orderNumber: order.order_number,
+        amountKobo: order.total_kobo,
+        bankCode: bank.code,
+        bankLabel: bank.label,
+        mode: 'LIVE',
+        failed: true,
+        bankInstruction: json.message || 'Bank USSD prompt failed. Please try another bank.',
+      };
+    } catch {
+      db.prepare("UPDATE orders SET payment_status = 'FAILED', updated_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        order.id,
+      );
+      db.prepare("UPDATE payments SET status = 'FAILED', updated_at = ? WHERE order_id = ?").run(
+        new Date().toISOString(),
+        order.id,
+      );
+
+      return {
+        provider: 'FLUTTERWAVE',
+        reference: paymentReference,
+        orderNumber: order.order_number,
+        amountKobo: order.total_kobo,
+        bankCode: bank.code,
+        bankLabel: bank.label,
+        mode: 'LIVE',
+        failed: true,
+        bankInstruction: 'Bank USSD service unreachable. Your order is saved; retry anytime via Check an order.',
+      };
+    }
+  }
+
+  const sandboxSig = crypto
+    .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
+    .update(`${paymentReference}:${order.total_kobo}`)
+    .digest('hex');
+
+  const nairaTotal = `N${Math.round(order.total_kobo / 100).toLocaleString('en-NG')}`;
+  return {
+    provider: 'FLUTTERWAVE',
+    reference: paymentReference,
+    orderNumber: order.order_number,
+    amountKobo: order.total_kobo,
+    bankCode: bank.code,
+    bankLabel: bank.label,
+    mode: 'SANDBOX',
+    failed: false,
+    bankInstruction: `SANDBOX TEST: Dial ${bank.dialHint} or confirm ${paymentReference} (${nairaTotal})`,
+    sandboxVerificationToken: sandboxSig,
+  };
+}
+
 export function verifyAndProcessPaymentWebhook(params: {
   provider: 'FLUTTERWAVE' | 'PAYSTACK';
   eventId: string;

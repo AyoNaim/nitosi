@@ -66,11 +66,19 @@ function mapBusinessRow(row: Record<string, unknown>): BusinessSummary {
     email: String(row.email),
     heroImageUrl: String(row.hero_image_url),
     isFeatured: Number(row.is_featured) === 1,
+    isDemo: Number(row.is_demo ?? 0) === 1,
     hoursVerified,
     isOpenNow: computeIsOpenNow(hours, hoursVerified),
     hours,
     averageResponseMinutes: row.average_response_minutes !== null ? Number(row.average_response_minutes) : null,
   };
+}
+
+export function isDemoDiscoveryVisible(): boolean {
+  const showFlag = process.env.NITOSI_SHOW_DEMO?.trim().toLowerCase();
+  if (showFlag === 'true') return true;
+  if (showFlag === 'false') return false;
+  return process.env.NODE_ENV !== 'production';
 }
 
 export function mapPharmacyProductRow(
@@ -123,13 +131,20 @@ export function listBusinesses(filters?: {
   verifiedOnly?: boolean;
   openNowOnly?: boolean;
   includeSuspended?: boolean;
+  includeUnverified?: boolean;
+  includeDemo?: boolean;
 }): BusinessSummary[] {
   const db = getDb();
   const clauses: string[] = [];
   const params: (string | number)[] = [];
 
-  if (!filters?.includeSuspended) {
+  if (!filters?.includeUnverified) {
+    clauses.push("verification_status = 'VERIFIED'");
+  } else if (!filters?.includeSuspended) {
     clauses.push("verification_status != 'SUSPENDED'");
+  }
+  if (!filters?.includeDemo && !isDemoDiscoveryVisible()) {
+    clauses.push('is_demo = 0');
   }
   if (filters?.type) {
     clauses.push('type = ?');
@@ -145,25 +160,47 @@ export function listBusinesses(filters?: {
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
-    .prepare(`SELECT * FROM businesses ${whereSql} ORDER BY is_featured DESC, verification_status = 'VERIFIED' DESC, name ASC`)
+    .prepare(
+      `SELECT * FROM businesses ${whereSql}
+       ORDER BY is_demo ASC,
+                CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END,
+                hours_verified DESC,
+                name ASC`,
+    )
     .all(...params) as Record<string, unknown>[];
 
-  const mapped = rows.map(mapBusinessRow);
+  const mapped = rows.map(mapBusinessRow).sort((a, b) => {
+    if (a.isDemo !== b.isDemo) return a.isDemo ? 1 : -1;
+    if (a.isOpenNow !== b.isOpenNow) return a.isOpenNow ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
   if (filters?.openNowOnly) {
     return mapped.filter((b) => b.hoursVerified && b.isOpenNow);
   }
   return mapped;
 }
 
-export function getBusinessBySlugOrId(slugOrId: string): {
+export function getBusinessBySlugOrId(
+  slugOrId: string,
+  options?: { includeUnverified?: boolean },
+): {
   business: BusinessSummary;
   pharmacyProducts: PharmacyProductItem[];
   menuItems: MenuItemRecord[];
   pharmacyCheckoutEnabled: boolean;
 } | null {
   const db = getDb();
+  const extraClauses: string[] = [];
+  if (!options?.includeUnverified) {
+    extraClauses.push("verification_status = 'VERIFIED'");
+    if (!isDemoDiscoveryVisible()) {
+      extraClauses.push('is_demo = 0');
+    }
+  }
+  const extraSql = extraClauses.length > 0 ? `AND ${extraClauses.join(' AND ')}` : '';
   const row = db
-    .prepare("SELECT * FROM businesses WHERE (slug = ? OR id = ?) AND verification_status != 'SUSPENDED' LIMIT 1")
+    .prepare(`SELECT * FROM businesses WHERE (slug = ? OR id = ?) ${extraSql} LIMIT 1`)
     .get(slugOrId, slugOrId) as Record<string, unknown> | undefined;
 
   if (!row) return null;
@@ -241,7 +278,7 @@ export function universalSearch(params: {
 
   const allBusinesses = listBusinesses({
     area: params.area,
-    verifiedOnly: params.verifiedOnly,
+    verifiedOnly: true,
     openNowOnly: params.openNowOnly,
   });
 
@@ -355,6 +392,12 @@ export function universalSearch(params: {
       .map((p) => {
         const b = bizById.get(String(p.business_id))!;
         return mapPharmacyProductRow(p, b);
+      })
+      .sort((a, b) => {
+        const bizA = bizById.get(a.businessId);
+        const bizB = bizById.get(b.businessId);
+        if (bizA && bizB && bizA.isDemo !== bizB.isDemo) return bizA.isDemo ? 1 : -1;
+        return a.name.localeCompare(b.name);
       });
   }
 
@@ -396,6 +439,12 @@ export function universalSearch(params: {
           dietaryNote: m.dietary_note ? String(m.dietary_note) : null,
           imageUrl: m.image_url ? String(m.image_url) : null,
         };
+      })
+      .sort((a, b) => {
+        const bizA = bizById.get(a.businessId);
+        const bizB = bizById.get(b.businessId);
+        if (bizA && bizB && bizA.isDemo !== bizB.isDemo) return bizA.isDemo ? 1 : -1;
+        return a.name.localeCompare(b.name);
       });
   }
 

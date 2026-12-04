@@ -69,6 +69,7 @@ export function hydrateOrders(orderRows: Record<string, unknown>[]): OrderRecord
       id: orderId,
       orderNumber: String(o.order_number),
       orderCategory: (o.order_category || 'RESTAURANT') as OrderCategory,
+      orderChannel: (o.order_channel === 'USSD' ? 'USSD' : 'WEB'),
       customerId: String(o.customer_id),
       customerName: String(o.customer_name),
       customerPhone: String(o.customer_phone),
@@ -114,6 +115,8 @@ export function createOrder(
     customerPhone?: string;
     idempotencyKey?: string;
     intentId?: string;
+    orderChannel?: 'WEB' | 'USSD';
+    ussdSessionId?: string | null;
     paymentProvider: 'FLUTTERWAVE' | 'PAYSTACK';
     items: { menuItemId?: string; pharmacyProductId?: string; quantity: number }[];
   },
@@ -124,6 +127,8 @@ export function createOrder(
   const paymentReference = `${input.paymentProvider === 'FLUTTERWAVE' ? 'FLW' : 'PSK'}-NIT-${crypto.randomInt(100000, 999999)}`;
   const idempotencyKey = input.idempotencyKey?.trim() || null;
   const intentId = input.intentId?.trim() || null;
+  const orderChannel = input.orderChannel === 'USSD' ? 'USSD' : 'WEB';
+  const ussdSessionId = input.ussdSessionId?.trim() || null;
 
   const order = withTransaction((db) => {
     if (idempotencyKey) {
@@ -342,18 +347,21 @@ export function createOrder(
 
     db.prepare(
       `INSERT INTO orders (
-        id, order_number, order_category, customer_id, business_id, fulfilment_method,
+        id, order_number, order_category, order_channel, ussd_session_id,
+        customer_id, business_id, fulfilment_method,
         delivery_area, delivery_address, delivery_instructions,
         requires_pharmacist_confirmation, requires_prescription_validation,
         prescription_reference, prescription_verified,
         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
         status, payment_status, payment_provider, payment_reference, idempotency_key,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
     ).run(
       orderId,
       orderNumber,
       orderCategory,
+      orderChannel,
+      ussdSessionId,
       customer.id,
       biz.id,
       input.fulfilmentMethod,

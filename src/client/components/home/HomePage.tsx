@@ -176,8 +176,8 @@ export function HomePage({
           {/* Right column: Full Osogbo market photography + crisp caption strip */}
           <div className="lg:col-span-6 flex flex-col border border-[#22221F]/15 bg-[#F5F2EA]">
             <ProgressiveImage
-              src="/src/assets/images/hero_osogbo_street.jpg"
-              alt="Local street market and storefronts in Osogbo"
+              src="/images/hero_osogbo_market.jpg"
+              alt="Local storefronts and bustling market life in Osogbo"
               aspectClass="aspect-[4/3] lg:flex-1 lg:min-h-[300px]"
               priority
             />

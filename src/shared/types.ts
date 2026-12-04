@@ -2,7 +2,7 @@ export type UserRole = 'CUSTOMER' | 'MERCHANT_OWNER' | 'MERCHANT_STAFF' | 'ADMIN
 
 export type BusinessType = 'PHARMACY' | 'RESTAURANT' | 'LOCAL_BUSINESS';
 
-export type VerificationStatus = 'VERIFIED' | 'PENDING_REVIEW' | 'UNVERIFIED' | 'SUSPENDED';
+export type VerificationStatus = 'VERIFIED' | 'PENDING_REVIEW' | 'UNVERIFIED' | 'REJECTED' | 'SUSPENDED';
 
 export type AvailabilityConfidence =
   | 'PROVIDER_CONFIRMED'
@@ -100,6 +100,7 @@ export interface BusinessSummary {
   email: string;
   heroImageUrl: string;
   isFeatured: boolean;
+  isDemo: boolean;
   hoursVerified: boolean;
   isOpenNow: boolean;
   hours: BusinessHour[];
@@ -215,6 +216,7 @@ export interface OrderRecord {
   id: string;
   orderNumber: string;
   orderCategory: OrderCategory;
+  orderChannel?: 'WEB' | 'USSD';
   customerId: string;
   customerName: string;
   customerPhone: string;
@@ -383,5 +385,9 @@ export interface PurchaseIntentRevalidationResult {
 
 export interface GoogleOAuthStatus {
   configured: boolean;
+  callbackPath?: string;
+  redirectUri?: string;
+  missing?: string[];
+  warnings?: string[];
 }
 

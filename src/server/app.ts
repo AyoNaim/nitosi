@@ -11,6 +11,7 @@ import { merchantRouter } from './routes/merchantRoutes';
 import { adminRouter } from './routes/adminRoutes';
 import { seoRouter } from './routes/seoRoutes';
 import { purchaseIntentRouter } from './routes/purchaseIntentRoutes';
+import { ussdRouter } from './routes/ussdRoutes';
 
 export function createApiApp() {
   const app = express();
@@ -46,6 +47,7 @@ export function createApiApp() {
   app.use('/api/merchant', merchantRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/purchase-intents', purchaseIntentRouter);
+  app.use('/api/ussd', ussdRouter);
 
   // Serve manifest cleanly
   app.get('/manifest.webmanifest', (_req, res) => {

@@ -180,7 +180,7 @@ export const createSupportTicketSchema = z.object({
 });
 
 export const adminVerifyBusinessSchema = z.object({
-  verificationStatus: z.enum(['VERIFIED', 'PENDING_REVIEW', 'UNVERIFIED', 'SUSPENDED']),
+  verificationStatus: z.enum(['VERIFIED', 'PENDING_REVIEW', 'UNVERIFIED', 'REJECTED', 'SUSPENDED']),
   hoursVerified: z.boolean(),
   reviewNote: z.string().trim().min(3).max(300),
 });

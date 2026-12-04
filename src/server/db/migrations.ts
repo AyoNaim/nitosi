@@ -632,6 +632,168 @@ const MIGRATIONS: Migration[] = [
         WHERE image_url LIKE '%17962122%' OR image_url IS NULL;
     `,
   },
+  {
+    id: '005_ussd_discovery_and_stock_images',
+    disableForeignKeys: true,
+    sql: `
+      -- 1. Support USSD guest customers (phone identity without invented email or password)
+      CREATE TABLE users_new (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE COLLATE NOCASE,
+        password_hash TEXT,
+        full_name TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        phone_normalized TEXT,
+        is_ussd_guest INTEGER NOT NULL DEFAULT 0,
+        role TEXT NOT NULL CHECK (role IN ('CUSTOMER', 'MERCHANT_OWNER', 'MERCHANT_STAFF', 'ADMIN')),
+        default_area TEXT NOT NULL DEFAULT 'Oke-Fia',
+        saved_address TEXT NOT NULL DEFAULT '',
+        notify_sms INTEGER NOT NULL DEFAULT 1,
+        notify_email INTEGER NOT NULL DEFAULT 1,
+        is_suspended INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO users_new (
+        id, email, password_hash, full_name, phone, phone_normalized, is_ussd_guest,
+        role, default_area, saved_address, notify_sms, notify_email, is_suspended, created_at, updated_at
+      )
+      SELECT
+        id, email, password_hash, full_name, phone, NULL, 0,
+        role, default_area, saved_address, notify_sms, notify_email, is_suspended, created_at, updated_at
+      FROM users;
+
+      DROP TABLE users;
+      ALTER TABLE users_new RENAME TO users;
+      CREATE INDEX IF NOT EXISTS idx_users_phone_normalized ON users(phone_normalized);
+
+      -- 2. Extend businesses with is_demo flag and REJECTED status while preserving all real businesses
+      CREATE TABLE businesses_new (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('PHARMACY', 'RESTAURANT', 'LOCAL_BUSINESS')),
+        category_label TEXT NOT NULL,
+        tagline TEXT NOT NULL,
+        description TEXT NOT NULL,
+        verification_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW'
+          CHECK (verification_status IN ('VERIFIED', 'PENDING_REVIEW', 'UNVERIFIED', 'REJECTED', 'SUSPENDED')),
+        pcn_license_ref TEXT,
+        superintendent_pharmacist TEXT,
+        area TEXT NOT NULL,
+        address TEXT NOT NULL,
+        landmark TEXT NOT NULL DEFAULT '',
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        phone TEXT NOT NULL,
+        email TEXT NOT NULL,
+        hero_image_url TEXT NOT NULL,
+        is_featured INTEGER NOT NULL DEFAULT 0,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        hours_verified INTEGER NOT NULL DEFAULT 0,
+        average_response_minutes INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO businesses_new (
+        id, organisation_id, slug, name, type, category_label, tagline, description,
+        verification_status, pcn_license_ref, superintendent_pharmacist,
+        area, address, landmark, latitude, longitude, phone, email, hero_image_url,
+        is_featured, is_demo, hours_verified, average_response_minutes, created_at, updated_at
+      )
+      SELECT
+        id, organisation_id, slug, name, type, category_label, tagline, description,
+        verification_status, pcn_license_ref, superintendent_pharmacist,
+        area, address, landmark, latitude, longitude, phone, email, hero_image_url,
+        CASE WHEN slug IN (
+          'oluyole-care-pharmacy-oke-fia',
+          'alafia-communal-pharmacy-olaiya',
+          'ibukun-oluwa-pharmacy-oja-oba',
+          'ori-olokun-heritage-kitchen-dada-estate',
+          'asawa-contemporary-bistro-lameco',
+          'odua-botanical-home-goods-alekuwodo'
+        ) THEN 0 ELSE is_featured END,
+        CASE WHEN slug IN (
+          'oluyole-care-pharmacy-oke-fia',
+          'alafia-communal-pharmacy-olaiya',
+          'ibukun-oluwa-pharmacy-oja-oba',
+          'ori-olokun-heritage-kitchen-dada-estate',
+          'asawa-contemporary-bistro-lameco',
+          'odua-botanical-home-goods-alekuwodo'
+        ) THEN 1 ELSE 0 END,
+        hours_verified, average_response_minutes, created_at, updated_at
+      FROM businesses;
+
+      DROP TABLE businesses;
+      ALTER TABLE businesses_new RENAME TO businesses;
+      CREATE INDEX IF NOT EXISTS idx_businesses_type_area ON businesses(type, area);
+      CREATE INDEX IF NOT EXISTS idx_businesses_org ON businesses(organisation_id);
+      CREATE INDEX IF NOT EXISTS idx_businesses_pub ON businesses(verification_status, is_demo);
+
+      CREATE TABLE business_verifications_new (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+        submitted_license_ref TEXT NOT NULL DEFAULT '',
+        submitted_pharmacist_name TEXT NOT NULL DEFAULT '',
+        reviewer_id TEXT REFERENCES users(id),
+        decision_status TEXT NOT NULL CHECK (decision_status IN ('VERIFIED', 'PENDING_REVIEW', 'UNVERIFIED', 'REJECTED', 'SUSPENDED')),
+        review_note TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT
+      );
+
+      INSERT INTO business_verifications_new
+      SELECT id, business_id, submitted_license_ref, submitted_pharmacist_name, reviewer_id, decision_status, review_note, reviewed_at
+      FROM business_verifications;
+
+      DROP TABLE business_verifications;
+      ALTER TABLE business_verifications_new RENAME TO business_verifications;
+
+      -- 3. Track order channel (WEB vs USSD) and USSD session link on orders
+      ALTER TABLE orders ADD COLUMN order_channel TEXT NOT NULL DEFAULT 'WEB' CHECK (order_channel IN ('WEB', 'USSD'));
+      ALTER TABLE orders ADD COLUMN ussd_session_id TEXT;
+
+      -- 4. Persistent network-mediated USSD sessions & idempotency callback log
+      CREATE TABLE IF NOT EXISTS ussd_sessions (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL DEFAULT 'AFRICAS_TALKING',
+        provider_session_id TEXT NOT NULL,
+        phone_number TEXT NOT NULL,
+        service_code TEXT NOT NULL,
+        menu_state TEXT NOT NULL,
+        context_json TEXT NOT NULL,
+        last_input_seq INTEGER NOT NULL DEFAULT 0,
+        order_id TEXT REFERENCES orders(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        UNIQUE(provider, provider_session_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ussd_sessions_phone ON ussd_sessions(phone_number);
+      CREATE INDEX IF NOT EXISTS idx_ussd_sessions_expires ON ussd_sessions(expires_at);
+
+      CREATE TABLE IF NOT EXISTS ussd_callback_events (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        provider_session_id TEXT NOT NULL,
+        input_seq INTEGER NOT NULL,
+        raw_text TEXT NOT NULL,
+        response_text TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(provider, provider_session_id, input_seq, raw_text)
+      );
+
+      -- 5. Migrate all stale /src/assets/images/* references to local public /images/*.jpg stock assets
+      UPDATE businesses SET hero_image_url = REPLACE(hero_image_url, '/src/assets/images/', '/images/')
+        WHERE hero_image_url LIKE '/src/assets/images/%';
+      UPDATE pharmacy_products SET image_url = REPLACE(image_url, '/src/assets/images/', '/images/')
+        WHERE image_url LIKE '/src/assets/images/%';
+      UPDATE menu_items SET image_url = REPLACE(image_url, '/src/assets/images/', '/images/')
+        WHERE image_url LIKE '/src/assets/images/%';
+    `,
+  },
 ];
 
 export function runMigrations(db: DatabaseSync): void {

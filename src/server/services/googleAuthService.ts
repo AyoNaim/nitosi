@@ -23,18 +23,114 @@ export function normalizeSafeReturnRoute(raw?: string | null): SafeReturnRoute {
   return 'home';
 }
 
-export function getGoogleOAuthCredentials(): { clientId: string; clientSecret: string } | null {
+export function getGoogleOAuthDiagnostics(): {
+  configured: boolean;
+  missing: string[];
+  warnings: string[];
+} {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
-  if (!clientId || !clientSecret) return null;
-  return { clientId, clientSecret };
+  const missing: string[] = [];
+  const warnings: string[] = [];
+
+  if (!clientId || clientId === 'MY_GOOGLE_CLIENT_ID') {
+    missing.push('GOOGLE_CLIENT_ID');
+  } else if (!clientId.endsWith('.apps.googleusercontent.com')) {
+    warnings.push('GOOGLE_CLIENT_ID does not end with .apps.googleusercontent.com — verify Web application client ID.');
+  }
+
+  if (!clientSecret || clientSecret === 'MY_GOOGLE_CLIENT_SECRET') {
+    missing.push('GOOGLE_CLIENT_SECRET');
+  }
+
+  if (process.env.VITE_GOOGLE_CLIENT_SECRET) {
+    warnings.push('Remove VITE_GOOGLE_CLIENT_SECRET immediately — OAuth secrets must remain strictly server-side.');
+  }
+
+  return {
+    configured: missing.length === 0,
+    missing,
+    warnings,
+  };
+}
+
+export function getGoogleOAuthCredentials(): { clientId: string; clientSecret: string } | null {
+  const diag = getGoogleOAuthDiagnostics();
+  if (!diag.configured) return null;
+  return {
+    clientId: process.env.GOOGLE_CLIENT_ID!.trim(),
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET!.trim(),
+  };
 }
 
 export function isGoogleOAuthConfigured(): boolean {
-  return getGoogleOAuthCredentials() !== null;
+  return getGoogleOAuthDiagnostics().configured;
+}
+
+export function logGoogleOAuthStartupDiagnostics(): void {
+  const diag = getGoogleOAuthDiagnostics();
+  const isProd = process.env.NODE_ENV === 'production';
+  const appUrl = process.env.APP_URL?.trim();
+  if (!diag.configured) {
+    const level = isProd ? console.warn : console.info;
+    level(
+      `[Nitosi Auth] Google Sign-In disabled cleanly: missing ${diag.missing.join(', ')}. ` +
+        'Configure both Web OAuth 2.0 credentials on the server and add /api/auth/google/callback to Google Cloud Console Authorized Redirect URIs.',
+    );
+  } else {
+    console.info(
+      `[Nitosi Auth] Google Sign-In configured (callback path: /api/auth/google/callback${
+        appUrl && appUrl !== 'MY_APP_URL' ? `, APP_URL: ${appUrl}` : ''
+      }).`,
+    );
+  }
+  for (const w of diag.warnings) {
+    console.warn(`[Nitosi Auth] Warning: ${w}`);
+  }
+}
+
+function isTrustedRequestHost(host: string): boolean {
+  const hostname = host.split(':')[0]?.toLowerCase() || '';
+  if (!hostname || hostname === '0.0.0.0') return false;
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.run.app')) {
+    return true;
+  }
+  const envAppUrl = process.env.APP_URL?.trim();
+  if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
+    try {
+      if (new URL(envAppUrl).hostname.toLowerCase() === hostname) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  return false;
 }
 
 export function getGoogleRedirectUri(req: Request): string {
+  const explicitRedirect = process.env.GOOGLE_REDIRECT_URI?.trim();
+  if (explicitRedirect) {
+    try {
+      const parsed = new URL(explicitRedirect);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+    } catch {
+      // Ignore invalid override and fall back
+    }
+  }
+
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+  const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
+  const host = forwardedHost || req.get('host') || '';
+
+  if (host && isTrustedRequestHost(host)) {
+    const isLocal = host.startsWith('127.0.0.1') || host.startsWith('localhost');
+    const proto = forwardedProto || (isLocal ? req.protocol || 'http' : 'https');
+    return `${proto}://${host}/api/auth/google/callback`;
+  }
+
   const envAppUrl = process.env.APP_URL?.trim();
   if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
     try {
@@ -43,15 +139,11 @@ export function getGoogleRedirectUri(req: Request): string {
         return `${parsed.origin}/api/auth/google/callback`;
       }
     } catch {
-      // Fallback to request origin
+      // Fall back to local host
     }
   }
 
-  const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
-  const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
-  const host = forwardedHost || req.get('host') || '127.0.0.1:3000';
-  const proto = forwardedProto || (host.startsWith('127.0.0.1') || host.startsWith('localhost') ? req.protocol || 'http' : 'https');
-  return `${proto}://${host}/api/auth/google/callback`;
+  return 'http://127.0.0.1:3000/api/auth/google/callback';
 }
 
 export interface VerifiedGoogleIdentity {
@@ -67,40 +159,117 @@ export interface GoogleOAuthDeps {
   verifyIdTokenFn?: (idToken: string, expectedNonce: string, expectedClientId: string) => Promise<VerifiedGoogleIdentity>;
 }
 
-function decodeJwtPayload(token: string): Record<string, unknown> {
-  const parts = token.split('.');
-  if (parts.length !== 3 || !parts[1]) {
-    throw new UnauthorizedError('Invalid Google identity token received.');
+interface GoogleJwk extends crypto.JsonWebKey {
+  kid?: string;
+  alg?: string;
+  use?: string;
+}
+
+const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+let cachedGoogleJwks: { keys: GoogleJwk[]; expiresAt: number } | null = null;
+
+async function fetchGoogleJwks(fetchFn: typeof fetch, forceRefresh = false): Promise<GoogleJwk[]> {
+  if (!forceRefresh && cachedGoogleJwks && Date.now() < cachedGoogleJwks.expiresAt) {
+    return cachedGoogleJwks.keys;
   }
+
+  const res = await fetchFn(GOOGLE_JWKS_URL, { method: 'GET' });
+  if (!res.ok) {
+    throw new UnauthorizedError('Unable to retrieve Google public signing keys for token verification.');
+  }
+  const body = (await res.json()) as { keys?: GoogleJwk[] };
+  if (!Array.isArray(body.keys) || body.keys.length === 0) {
+    throw new UnauthorizedError('Google returned an empty JWKS keyset.');
+  }
+
+  let ttlMs = 60 * 60 * 1000;
+  const cc = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  if (maxAgeMatch) {
+    const secs = Number(maxAgeMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      ttlMs = Math.min(secs * 1000, 6 * 60 * 60 * 1000);
+    }
+  }
+
+  cachedGoogleJwks = { keys: body.keys, expiresAt: Date.now() + ttlMs };
+  return body.keys;
+}
+
+export function clearGoogleJwksCache(): void {
+  cachedGoogleJwks = null;
+}
+
+function decodeJwtSegment(segment: string, label: string): Record<string, unknown> {
   try {
-    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<string, unknown>;
+    return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8')) as Record<string, unknown>;
   } catch {
-    throw new UnauthorizedError('Unable to parse Google identity token.');
+    throw new UnauthorizedError(`Unable to parse Google identity token ${label}.`);
   }
 }
 
-async function defaultVerifyGoogleIdToken(
+export async function verifyGoogleIdTokenWithJwks(
   idToken: string,
   expectedNonce: string,
   expectedClientId: string,
+  fetchFn: typeof fetch = fetch,
 ): Promise<VerifiedGoogleIdentity> {
-  const claims = decodeJwtPayload(idToken);
+  const parts = idToken.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new UnauthorizedError('Invalid Google identity token format received.');
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeJwtSegment(headerB64, 'header');
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new UnauthorizedError('Unsupported Google identity token signing algorithm or missing key ID.');
+  }
+
+  let keys = await fetchGoogleJwks(fetchFn, false);
+  let jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    keys = await fetchGoogleJwks(fetchFn, true);
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) {
+    throw new UnauthorizedError('Google signing key for identity token could not be found.');
+  }
+
+  let signatureValid = false;
+  try {
+    const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+    const signature = Buffer.from(signatureB64, 'base64url');
+    signatureValid = crypto.verify('RSA-SHA256', signingInput, publicKey, signature);
+  } catch {
+    signatureValid = false;
+  }
+
+  if (!signatureValid) {
+    throw new UnauthorizedError('Google identity token signature verification failed.');
+  }
+
+  const claims = decodeJwtSegment(payloadB64, 'claims');
   const iss = String(claims.iss || '');
   if (iss !== 'https://accounts.google.com' && iss !== 'accounts.google.com') {
     throw new UnauthorizedError('Untrusted Google token issuer.');
   }
+
   const aud = String(claims.aud || '');
   if (aud !== expectedClientId) {
     throw new UnauthorizedError('Google token audience mismatch.');
   }
+
   const exp = Number(claims.exp || 0);
   if (!Number.isFinite(exp) || exp * 1000 <= Date.now()) {
     throw new UnauthorizedError('Google identity token has expired.');
   }
+
   const nonce = String(claims.nonce || '');
   if (!nonce || nonce !== expectedNonce) {
     throw new UnauthorizedError('Google authentication nonce check failed.');
   }
+
   const sub = String(claims.sub || '').trim();
   const email = String(claims.email || '').trim().toLowerCase();
   const emailVerified = claims.email_verified === true || claims.email_verified === 'true';
@@ -123,12 +292,13 @@ export function createGoogleAuthUrl(params: {
   intentId?: string | null;
   flowMode?: 'popup' | 'redirect';
 }): { url: string; state: string } {
+  const diag = getGoogleOAuthDiagnostics();
   const creds = getGoogleOAuthCredentials();
   if (!creds) {
     throw new AppError(
       503,
       'GOOGLE_AUTH_UNCONFIGURED',
-      'Google Sign-In is not configured yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in environment secrets.',
+      `Google Sign-In is not configured (${diag.missing.join(', ')} missing on the server). Use email sign-in or configure server OAuth credentials.`,
     );
   }
 
@@ -332,11 +502,22 @@ export async function handleGoogleCallback(
 
     const tokenJson = (await tokenRes.json()) as { id_token?: string; error?: string; error_description?: string };
     if (!tokenRes.ok || !tokenJson.id_token) {
+      if (tokenJson.error === 'redirect_uri_mismatch') {
+        throw new UnauthorizedError(
+          `Google redirect URI mismatch (${stateRow.redirect_uri}). Add this exact callback URI to Google Cloud Console.`,
+        );
+      }
+      if (tokenJson.error === 'invalid_client') {
+        throw new UnauthorizedError(
+          'Google OAuth client credentials were rejected. Verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server.',
+        );
+      }
       throw new UnauthorizedError(tokenJson.error_description || 'Google rejected the authorization exchange.');
     }
 
-    const verifyFn = deps.verifyIdTokenFn || defaultVerifyGoogleIdToken;
-    const identity = await verifyFn(tokenJson.id_token, stateRow.nonce, creds.clientId);
+    const identity = deps.verifyIdTokenFn
+      ? await deps.verifyIdTokenFn(tokenJson.id_token, stateRow.nonce, creds.clientId)
+      : await verifyGoogleIdTokenWithJwks(tokenJson.id_token, stateRow.nonce, creds.clientId, fetchFn);
 
     if (!identity.emailVerified) {
       throw new ForbiddenError('Please verify your Google email address before signing in to Nítòsí.');
@@ -374,22 +555,32 @@ export async function handleGoogleCallback(
           if (existingUser.is_suspended === 1) {
             throw new ForbiddenError('This account has been suspended by Nítòsí Operations.');
           }
+          const boundGoogle = txDb
+            .prepare("SELECT provider_subject FROM oauth_accounts WHERE user_id = ? AND provider = 'GOOGLE' LIMIT 1")
+            .get(existingUser.id) as { provider_subject: string } | undefined;
+          if (boundGoogle && boundGoogle.provider_subject !== identity.sub) {
+            throw new ForbiddenError(
+              'This account is already linked to a different Google identity. Sign in with that Google account or email password.',
+            );
+          }
           userId = existingUser.id;
           linkedExistingAccount = true;
-          txDb
-            .prepare(
-              `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
-               VALUES (?, ?, 'GOOGLE', ?, ?, 1, ?, ?, ?)`,
-            )
-            .run(
-              crypto.randomUUID(),
-              existingUser.id,
-              identity.sub,
-              identity.email,
-              identity.picture || null,
-              txNow,
-              txNow,
-            );
+          if (!boundGoogle) {
+            txDb
+              .prepare(
+                `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
+                 VALUES (?, ?, 'GOOGLE', ?, ?, 1, ?, ?, ?)`,
+              )
+              .run(
+                crypto.randomUUID(),
+                existingUser.id,
+                identity.sub,
+                identity.email,
+                identity.picture || null,
+                txNow,
+                txNow,
+              );
+          }
         } else {
           // 3. Create brand new user strictly as CUSTOMER
           userId = crypto.randomUUID();

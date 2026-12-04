@@ -23,9 +23,9 @@ import { createNotificationSafe } from '../services/jobScheduler';
 import {
   createGoogleAuthUrl,
   exchangeGoogleHandoff,
+  getGoogleOAuthDiagnostics,
   getGoogleRedirectUri,
   handleGoogleCallback,
-  isGoogleOAuthConfigured,
 } from '../services/googleAuthService';
 
 export const authRouter = Router();
@@ -112,10 +112,10 @@ authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
 
       const defaultHero =
         input.businessType === 'PHARMACY'
-          ? '/src/assets/images/pharm_oluyole_store.jpg'
+          ? '/images/pharm_oluyole_store.jpg'
           : input.businessType === 'RESTAURANT'
-            ? '/src/assets/images/rest_oriolokun_dining.jpg'
-            : '/src/assets/images/local_odua_botanical.jpg';
+            ? '/images/rest_oriolokun_dining.jpg'
+            : '/images/local_odua_botanical.jpg';
 
       db.prepare(
         `INSERT INTO businesses (
@@ -173,9 +173,9 @@ authRouter.post('/login', authLimiter, (req, res, next) => {
     const db = getDb();
     const row = db
       .prepare('SELECT id, password_hash, is_suspended FROM users WHERE email = ? LIMIT 1')
-      .get(input.email.toLowerCase()) as { id: string; password_hash: string; is_suspended: number } | undefined;
+      .get(input.email.toLowerCase()) as { id: string; password_hash: string | null; is_suspended: number } | undefined;
 
-    if (!row || !verifyPassword(input.password, row.password_hash)) {
+    if (!row || !row.password_hash || !verifyPassword(input.password, row.password_hash)) {
       throw new UnauthorizedError('Invalid email or password.');
     }
     if (row.is_suspended === 1) {
@@ -245,11 +245,12 @@ authRouter.post('/admin/claim', authLimiter, (req, res, next) => {
     const userId = withTransaction((txDb) => {
       const existingAdmin = txDb
         .prepare("SELECT id, email, password_hash FROM users WHERE role = 'ADMIN' LIMIT 1")
-        .get() as { id: string; email: string; password_hash: string } | undefined;
+        .get() as { id: string; email: string; password_hash: string | null } | undefined;
 
       if (existingAdmin) {
         if (
           existingAdmin.email.toLowerCase() !== input.email.toLowerCase() ||
+          !existingAdmin.password_hash ||
           !verifyPassword(input.password, existingAdmin.password_hash)
         ) {
           throw new UnauthorizedError('Operations console already claimed. Sign in with the claimed administrator credentials.');
@@ -383,8 +384,15 @@ authRouter.post('/support-tickets', requireAuth, (req, res, next) => {
   }
 });
 
-authRouter.get('/google/status', (_req, res) => {
-  res.json({ configured: isGoogleOAuthConfigured() });
+authRouter.get('/google/status', (req, res) => {
+  const diag = getGoogleOAuthDiagnostics();
+  res.json({
+    configured: diag.configured,
+    callbackPath: '/api/auth/google/callback',
+    redirectUri: getGoogleRedirectUri(req),
+    missing: diag.missing,
+    warnings: diag.warnings,
+  });
 });
 
 authRouter.get('/google/url', authLimiter, (req, res, next) => {

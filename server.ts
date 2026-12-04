@@ -7,12 +7,14 @@ import { getDb } from './src/server/db/client';
 import { runMigrations } from './src/server/db/migrations';
 import { seedInitialData } from './src/server/db/seed';
 import { startBackgroundScheduler } from './src/server/services/jobScheduler';
+import { logGoogleOAuthStartupDiagnostics } from './src/server/services/googleAuthService';
 import { createApiApp } from './src/server/app';
 
 async function bootstrap() {
   const db = getDb();
   runMigrations(db);
   seedInitialData(db);
+  logGoogleOAuthStartupDiagnostics();
   startBackgroundScheduler();
 
   const app = createApiApp();

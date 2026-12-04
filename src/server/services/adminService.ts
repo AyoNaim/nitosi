@@ -51,7 +51,7 @@ export function getAdminDashboardOverview() {
     )
     .all();
 
-  const businesses = listBusinesses({ includeSuspended: true });
+  const businesses = listBusinesses({ includeSuspended: true, includeUnverified: true, includeDemo: true });
   const bizMap = new Map(businesses.map((b) => [b.id, b]));
 
   const productRows = db

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Phone, Bell, LogOut, Check, MapPin, LifeBuoy, Navigation, FileText, RefreshCw, AlertTriangle } from 'lucide-react';
+import { Phone, Bell, LogOut, MapPin, LifeBuoy, Navigation, FileText, RefreshCw, AlertTriangle } from 'lucide-react';
 import { apiFetch, ApiClientError } from '../../lib/api';
 import {
   describeEnquiryStatus,
@@ -15,40 +15,15 @@ import type {
   AvailabilityEnquiryRecord,
   NotificationRecord,
   OrderRecord,
-  OrderStatus,
 } from '../../../shared/types';
 import { useAuthStore } from '../../stores/authStore';
 import { useToastStore } from '../../stores/toastStore';
 import { GoogleSignInButton } from '../auth/GoogleSignInButton';
+import { OrderTrackingStepper, isOrderTerminalForPolling } from './OrderTrackingStepper';
 
 interface CustomerAccountViewProps {
   onOpenAuth: (tab?: 'login' | 'register' | 'merchant') => void;
   onSelectBusiness: (slug: string) => void;
-}
-
-const TRACKING_STAGES: {
-  id: string;
-  label: string;
-  matches: OrderStatus[];
-}[] = [
-  { id: 'placed', label: 'Placed', matches: ['PENDING'] },
-  {
-    id: 'confirmed',
-    label: 'Confirmed',
-    matches: ['AWAITING_PHARMACY_CONFIRMATION', 'AWAITING_PRESCRIPTION_VERIFICATION', 'ACCEPTED'],
-  },
-  { id: 'preparing', label: 'Preparing', matches: ['PREPARING'] },
-  { id: 'ready', label: 'Ready', matches: ['READY', 'READY_FOR_COLLECTION', 'READY_FOR_DISPATCH'] },
-  { id: 'transit', label: 'On the way', matches: ['OUT_FOR_DELIVERY'] },
-  { id: 'delivered', label: 'Delivered', matches: ['DELIVERED'] },
-];
-
-function getStageIndex(status: OrderStatus): number {
-  if (['REJECTED', 'CANCELLED', 'PAYMENT_FAILED', 'REFUND_PENDING', 'REFUNDED'].includes(status)) {
-    return -1;
-  }
-  const idx = TRACKING_STAGES.findIndex((s) => s.matches.includes(status));
-  return idx >= 0 ? idx : 0;
 }
 
 export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAccountViewProps) {
@@ -99,16 +74,30 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
     queryFn: () => apiFetch<{ enquiries: AvailabilityEnquiryRecord[] }>('/api/enquiries/mine'),
   });
 
-  const { data: ordersData } = useQuery({
+  const {
+    data: ordersData,
+    refetch: refetchOrders,
+    isFetching: isFetchingOrders,
+  } = useQuery({
     queryKey: ['my-orders', user?.id],
     enabled: Boolean(user),
     queryFn: () => apiFetch<{ orders: OrderRecord[] }>('/api/orders/mine'),
+    refetchInterval: (query) => {
+      const list = query.state.data?.orders ?? [];
+      const hasActiveOrder = list.some((ord) => !isOrderTerminalForPolling(ord.status));
+      return hasActiveOrder ? 5000 : false;
+    },
   });
 
   const { data: notificationsData } = useQuery({
     queryKey: ['my-notifications', user?.id],
     enabled: Boolean(user),
     queryFn: () => apiFetch<{ notifications: NotificationRecord[] }>('/api/auth/notifications'),
+    refetchInterval: () => {
+      const list = ordersData?.orders ?? [];
+      const hasActiveOrder = list.some((ord) => !isOrderTerminalForPolling(ord.status));
+      return hasActiveOrder ? 10000 : false;
+    },
   });
 
   const cancelEnquiryMutation = useMutation({
@@ -297,7 +286,7 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
           <div className="text-xs font-medium text-[#B86B49]">Nítòsí Account</div>
           <h1 className="font-editorial text-4xl text-[#22221F] mt-1">{user.fullName}</h1>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
-            <span>{user.email}</span>
+            <span>{user.email || user.phone || 'Osogbo Account'}</span>
             <span aria-hidden="true">·</span>
             <span>{user.defaultArea}</span>
           </div>
@@ -348,7 +337,6 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
             ) : (
               orders.map((ord) => {
                 const heroStatus = getConsumerDeliveryHeadline(ord);
-                const stageIdx = getStageIndex(ord.status);
 
                 return (
                   <article
@@ -370,11 +358,29 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
                         <span aria-hidden="true">·</span>
                         <span className="text-[#45443F]">
                           {ord.orderCategory === 'PHARMACY' ? 'Pharmacy' : 'Kitchen'}
+                          {ord.orderChannel === 'USSD' ? ' · USSD' : ''}
                         </span>
                       </div>
-                      <span className="font-semibold text-[#B86B49]">
-                        {describeOrderStatus(ord.status)}
-                      </span>
+                      <div className="flex items-center gap-3">
+                        <span className="font-semibold text-[#B86B49]">
+                          {describeOrderStatus(ord.status)}
+                        </span>
+                        {!isOrderTerminalForPolling(ord.status) && (
+                          <button
+                            type="button"
+                            onClick={() => refetchOrders()}
+                            disabled={isFetchingOrders}
+                            className="inline-flex items-center gap-1 border border-[#22221F]/20 px-2 py-1 text-[11px] text-[#45443F] hover:text-[#22221F] cursor-pointer"
+                            title="Refresh order status"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${isFetchingOrders ? 'animate-spin' : ''}`}
+                              aria-hidden="true"
+                            />
+                            <span>Refresh</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {/* Friendly Consumer Tracking Hero Banner */}
@@ -480,52 +486,8 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
                       </div>
                     )}
 
-                    {/* 6-Stage Progress Timeline Stepper */}
-                    {stageIdx >= 0 && (
-                      <div className="space-y-2">
-                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-                          {TRACKING_STAGES.map((stage, idx) => {
-                            const completed = idx < stageIdx;
-                            const active = idx === stageIdx;
-                            const matchedHist = ord.history.find((h) => stage.matches.includes(h.status));
-                            return (
-                              <div key={stage.id} className="space-y-1">
-                                <div
-                                  className={`h-1.5 w-full ${
-                                    active
-                                      ? 'bg-[#B86B49]'
-                                      : completed
-                                        ? 'bg-[#2C4A2B]'
-                                        : 'bg-[#22221F]/12'
-                                  }`}
-                                />
-                                <div className="flex items-center gap-1 text-[11px]">
-                                  {completed && <Check className="h-3 w-3 text-[#2C4A2B] shrink-0" />}
-                                  <span
-                                    className={
-                                      active
-                                        ? 'font-semibold text-[#22221F]'
-                                        : completed
-                                          ? 'text-[#2C4A2B] font-medium'
-                                          : 'text-[#45443F]/75'
-                                    }
-                                  >
-                                    {stage.id === 'ready' && ord.fulfilmentMethod === 'COLLECTION'
-                                      ? 'Ready Pickup'
-                                      : stage.label}
-                                  </span>
-                                </div>
-                                {matchedHist && (
-                                  <div className="font-mono text-[10px] text-[#45443F] tabular-nums">
-                                    {formatWatTime(matchedHist.createdAt)}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
+                    {/* Dynamic Real-Time Order Status Tracking Stepper */}
+                    <OrderTrackingStepper order={ord} />
 
                     {/* Prescription Verification Notice */}
                     {ord.orderCategory === 'PHARMACY' && ord.requiresPrescriptionValidation && (

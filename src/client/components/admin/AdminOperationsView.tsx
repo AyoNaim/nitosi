@@ -335,7 +335,8 @@ export function AdminOperationsView() {
   const filteredUsers = overview.users.filter(
     (u) =>
       u.full_name.toLowerCase().includes(userSearch.toLowerCase()) ||
-      u.email.toLowerCase().includes(userSearch.toLowerCase()),
+      (u.email || '').toLowerCase().includes(userSearch.toLowerCase()) ||
+      (u.phone || '').toLowerCase().includes(userSearch.toLowerCase()),
   );
 
   return (
@@ -469,6 +470,12 @@ export function AdminOperationsView() {
                   <span>{biz.area}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-semibold text-[#B86B49]">{biz.verificationStatus}</span>
+                  {biz.isDemo && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono text-[11px] text-[#45443F]">Demo fixture</span>
+                    </>
+                  )}
                 </div>
                 <div className="text-base font-semibold text-[#22221F]">{biz.name}</div>
                 <div className="text-xs text-[#45443F]">
@@ -509,6 +516,20 @@ export function AdminOperationsView() {
                   className="border border-[#22221F]/30 px-3.5 py-2 text-xs font-medium cursor-pointer"
                 >
                   Flag Review
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    verifyBizMutation.mutate({
+                      id: biz.id,
+                      verificationStatus: 'REJECTED',
+                      hoursVerified: false,
+                      reviewNote: 'Application declined during Nítòsí verification review.',
+                    })
+                  }
+                  className="border border-[#7A2E2E]/60 px-3.5 py-2 text-xs font-medium text-[#7A2E2E] cursor-pointer"
+                >
+                  Reject
                 </button>
                 <button
                   type="button"
@@ -733,7 +754,7 @@ export function AdminOperationsView() {
                   <span className="font-semibold text-[#22221F]">{u.full_name}</span>
                   <span className="font-mono text-[11px] text-[#B86B49]">{u.role}</span>
                 </div>
-                <div className="font-mono text-[#45443F] break-all">{u.email}</div>
+                <div className="font-mono text-[#45443F] break-all">{u.email || `USSD · ${u.phone}`}</div>
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[#45443F]">{u.default_area}</span>
                   {u.role !== 'ADMIN' && (
@@ -758,7 +779,7 @@ export function AdminOperationsView() {
               <thead className="border-b border-[#22221F]/12 text-[#45443F]">
                 <tr>
                   <th className="p-3">Name</th>
-                  <th className="p-3">Email</th>
+                  <th className="p-3">Email / Phone</th>
                   <th className="p-3">Role</th>
                   <th className="p-3">Area</th>
                   <th className="p-3 text-right">Action</th>
@@ -768,7 +789,7 @@ export function AdminOperationsView() {
                 {filteredUsers.map((u) => (
                   <tr key={u.id}>
                     <td className="p-3 font-medium">{u.full_name}</td>
-                    <td className="p-3 font-mono">{u.email}</td>
+                    <td className="p-3 font-mono">{u.email || `USSD · ${u.phone}`}</td>
                     <td className="p-3">{u.role}</td>
                     <td className="p-3">{u.default_area}</td>
                     <td className="p-3 text-right">

@@ -10,7 +10,7 @@ export function rebuildSearchIndex(db: DatabaseSync): void {
   );
 
   const businesses = db
-    .prepare("SELECT id, type, name, category_label, tagline, area FROM businesses WHERE verification_status != 'SUSPENDED'")
+    .prepare("SELECT id, type, name, category_label, tagline, area FROM businesses WHERE verification_status = 'VERIFIED'")
     .all() as { id: string; type: string; name: string; category_label: string; tagline: string; area: string }[];
 
   for (const biz of businesses) {
@@ -22,7 +22,7 @@ export function rebuildSearchIndex(db: DatabaseSync): void {
       `SELECT p.id, p.business_id, p.name, p.brand, p.generic_name, p.category, b.area
        FROM pharmacy_products p
        JOIN businesses b ON b.id = p.business_id
-       WHERE b.verification_status != 'SUSPENDED'`,
+       WHERE b.verification_status = 'VERIFIED'`,
     )
     .all() as {
     id: string;
@@ -50,7 +50,7 @@ export function rebuildSearchIndex(db: DatabaseSync): void {
       `SELECT m.id, m.business_id, m.name, m.description, m.menu_category, b.area
        FROM menu_items m
        JOIN businesses b ON b.id = m.business_id
-       WHERE b.verification_status != 'SUSPENDED'`,
+       WHERE b.verification_status = 'VERIFIED'`,
     )
     .all() as {
     id: string;
@@ -73,17 +73,15 @@ export function rebuildSearchIndex(db: DatabaseSync): void {
   }
 }
 
-export function seedInitialData(db: DatabaseSync): void {
-  const existingBiz = db.prepare('SELECT COUNT(*) as count FROM businesses').get() as { count: number };
-  if (existingBiz.count > 0) {
-    // Ensure sandbox controlled drug item and sample pharmacy order exist if upgrading an existing .data SQLite file
-    ensureUpgradeDemoRecords(db);
-    return;
-  }
+export function shouldSeedDemoData(): boolean {
+  const flag = process.env.NITOSI_SEED_DEMO?.trim().toLowerCase();
+  if (flag === 'true') return true;
+  if (flag === 'false') return false;
+  return process.env.NODE_ENV !== 'production';
+}
 
+function ensureBaseSystemConfigAndPartners(db: DatabaseSync): { partner1Id: string; partner2Id: string } {
   const now = new Date().toISOString();
-  const inTwoHours = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
-
   const insertConfig = db.prepare(
     'INSERT OR IGNORE INTO system_configurations (key, value, description, updated_at) VALUES (?, ?, ?, ?)',
   );
@@ -97,11 +95,36 @@ export function seedInitialData(db: DatabaseSync): void {
     now,
   );
 
+  const existingPartners = db.prepare('SELECT id FROM delivery_partners ORDER BY rowid ASC LIMIT 2').all() as { id: string }[];
+  if (existingPartners.length >= 2) {
+    return { partner1Id: existingPartners[0].id, partner2Id: existingPartners[1].id };
+  }
+
   const partner1Id = crypto.randomUUID();
   const partner2Id = crypto.randomUUID();
   const insertPartner = db.prepare('INSERT INTO delivery_partners (id, name, phone, zone, is_active) VALUES (?, ?, ?, ?, 1)');
   insertPartner.run(partner1Id, 'Osun Swift Dispatch (Central)', '+234 803 412 8890', 'Oke-Fia / Olaiya / Oja Oba');
   insertPartner.run(partner2Id, 'Aje Express Riders', '+234 805 719 3304', 'Alekuwodo / Dada Estate / Lameco');
+  return { partner1Id, partner2Id };
+}
+
+export function seedInitialData(db: DatabaseSync): void {
+  const { partner1Id } = ensureBaseSystemConfigAndPartners(db);
+
+  if (!shouldSeedDemoData()) {
+    rebuildSearchIndex(db);
+    return;
+  }
+
+  const existingBiz = db.prepare('SELECT COUNT(*) as count FROM businesses').get() as { count: number };
+  if (existingBiz.count > 0) {
+    ensureUpgradeDemoRecords(db);
+    rebuildSearchIndex(db);
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const inTwoHours = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
 
   const customerId = crypto.randomUUID();
   const pharmOwner1Id = crypto.randomUUID();
@@ -214,8 +237,8 @@ export function seedInitialData(db: DatabaseSync): void {
       id, organisation_id, slug, name, type, category_label, tagline, description,
       verification_status, pcn_license_ref, superintendent_pharmacist,
       area, address, landmark, latitude, longitude, phone, email, hero_image_url,
-      is_featured, hours_verified, average_response_minutes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      is_featured, is_demo, hours_verified, average_response_minutes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
   );
 
   insertBiz.run(
@@ -237,8 +260,8 @@ export function seedInitialData(db: DatabaseSync): void {
     4.5452,
     '+234 803 771 2045',
     'care@oluyolecare.ng',
-    '/src/assets/images/pharm_oluyole_store.jpg',
-    1,
+    '/images/pharm_oluyole_store.jpg',
+    0,
     1,
     9,
     now,
@@ -264,8 +287,8 @@ export function seedInitialData(db: DatabaseSync): void {
     4.5571,
     '+234 802 918 4410',
     'desk@alafiacommunal.ng',
-    '/src/assets/images/pharm_alafia_counter.jpg',
-    1,
+    '/images/pharm_alafia_counter.jpg',
+    0,
     1,
     14,
     now,
@@ -291,7 +314,7 @@ export function seedInitialData(db: DatabaseSync): void {
     4.5635,
     '+234 807 402 1955',
     'hello@ibukunpharmacy.ng',
-    '/src/assets/images/pharm_ibukun_dispensary.jpg',
+    '/images/pharm_ibukun_dispensary.jpg',
     0,
     0,
     22,
@@ -318,8 +341,8 @@ export function seedInitialData(db: DatabaseSync): void {
     4.5712,
     '+234 809 551 7820',
     'kitchen@oriolokun.ng',
-    '/src/assets/images/rest_oriolokun_dining.jpg',
-    1,
+    '/images/rest_oriolokun_dining.jpg',
+    0,
     1,
     12,
     now,
@@ -345,8 +368,8 @@ export function seedInitialData(db: DatabaseSync): void {
     4.5398,
     '+234 813 224 6109',
     'orders@asawabistro.ng',
-    '/src/assets/images/rest_asawa_grill.jpg',
-    1,
+    '/images/rest_asawa_grill.jpg',
+    0,
     1,
     10,
     now,
@@ -372,7 +395,7 @@ export function seedInitialData(db: DatabaseSync): void {
     4.5498,
     '+234 806 882 3100',
     'studio@oduabotanical.ng',
-    '/src/assets/images/local_odua_botanical.jpg',
+    '/images/local_odua_botanical.jpg',
     0,
     1,
     18,
@@ -423,7 +446,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'Novartis',
     'Artemether / Lumefantrine',
     'Standard adult antimalarial combination blister course checked by dispensary staff before release.',
-    '/src/assets/images/prod_coartem_blister.jpg',
+    '/images/prod_coartem_blister.jpg',
     '6 Tablets (Adult Course)',
     'Antimalarial Therapy',
     1,
@@ -446,7 +469,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'Emzor',
     'Acetaminophen',
     'Everyday household analgesic & fever relief caplets sealed in tamper-evident foil packs.',
-    '/src/assets/images/prod_paracetamol_pack.jpg',
+    '/images/prod_paracetamol_pack.jpg',
     'Pack of 24 Caplets',
     'Pain & Fever Relief',
     0,
@@ -469,7 +492,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'Sanofi',
     'Insulin Glargine 100 IU/mL',
     'Cold-chain prefilled insulin pen stored between 2°C and 8°C. Valid prescription required.',
-    '/src/assets/images/prod_insulin_pen.jpg',
+    '/images/prod_insulin_pen.jpg',
     '3mL Prefilled Pen (Cold Chain)',
     'Diabetes & Endocrine Care',
     1,
@@ -492,7 +515,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'Restricted Schedule',
     'Tramadol Hydrochloride',
     'Controlled opioid analgesic — strictly excluded from online commerce under Nigerian regulations.',
-    '/src/assets/images/prod_tramadol_restricted.jpg',
+    '/images/prod_tramadol_restricted.jpg',
     'Blister of 10 Capsules',
     'Controlled Substances',
     1,
@@ -515,7 +538,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'GSK',
     'Amoxicillin / Clavulanic Acid',
     'Prescription antibiotic tablets. Must present a verifiable clinician prescription reference at checkout.',
-    '/src/assets/images/prod_augmentin_pack.jpg',
+    '/images/prod_augmentin_pack.jpg',
     '14 Film-Coated Tablets',
     'Antibacterial Therapy',
     1,
@@ -538,7 +561,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'Emzor',
     'Oral Rehydration Salts & Zinc 20mg',
     'Co-packaged rehydration sachets and dispersible zinc tablets for family hydration care.',
-    '/src/assets/images/prod_ors_zinc.jpg',
+    '/images/prod_ors_zinc.jpg',
     '5 Sachets + 10 Tablets',
     'Paediatric Care',
     0,
@@ -561,7 +584,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'GSK',
     'Salbutamol Sulfate Inhaler',
     'Metered-dose bronchodilator inhaler for clinician-managed respiratory care.',
-    '/src/assets/images/prod_ventolin_inhaler.jpg',
+    '/images/prod_ventolin_inhaler.jpg',
     '200 Metered Doses',
     'Respiratory Care',
     1,
@@ -584,7 +607,7 @@ export function seedInitialData(db: DatabaseSync): void {
     'Vitabiotics',
     'Ascorbic Acid 1000mg / Zinc',
     'Daily wellness effervescent tablets awaiting Nítòsí administrative product review.',
-    '/src/assets/images/prod_vitaminc_effervescent.jpg',
+    '/images/prod_vitaminc_effervescent.jpg',
     'Tube of 20 Tablets',
     'Daily Wellness',
     0,
@@ -647,7 +670,7 @@ export function seedInitialData(db: DatabaseSync): void {
     650000,
     25,
     'Contains spicy ata rodo glaze',
-    '/src/assets/images/menu_jollof_goat.jpg',
+    '/images/menu_jollof_goat.jpg',
     now,
     now,
   );
@@ -661,7 +684,7 @@ export function seedInitialData(db: DatabaseSync): void {
     580000,
     30,
     'Traditional family portion',
-    '/src/assets/images/menu_iyan_egusi.jpg',
+    '/images/menu_iyan_egusi.jpg',
     now,
     now,
   );
@@ -675,7 +698,7 @@ export function seedInitialData(db: DatabaseSync): void {
     140000,
     5,
     'Naturally sweetened',
-    '/src/assets/images/menu_zobo_drink.jpg',
+    '/images/menu_zobo_drink.jpg',
     now,
     now,
   );
@@ -689,7 +712,7 @@ export function seedInitialData(db: DatabaseSync): void {
     520000,
     20,
     'Contains groundnuts',
-    '/src/assets/images/menu_suya_platter.jpg',
+    '/images/menu_suya_platter.jpg',
     now,
     now,
   );
@@ -703,7 +726,7 @@ export function seedInitialData(db: DatabaseSync): void {
     610000,
     22,
     'Gluten-free',
-    '/src/assets/images/menu_ofada_rice.jpg',
+    '/images/menu_ofada_rice.jpg',
     now,
     now,
   );
@@ -717,7 +740,7 @@ export function seedInitialData(db: DatabaseSync): void {
     180000,
     5,
     'Dairy-free',
-    '/src/assets/images/menu_tigernut_drink.jpg',
+    '/images/menu_tigernut_drink.jpg',
     now,
     now,
   );
@@ -877,7 +900,7 @@ function ensureUpgradeDemoRecords(db: DatabaseSync): void {
         indicative_price_kobo, stock_quantity, last_confirmed_at, notes, created_at, updated_at
       ) VALUES (?, ?, 'Tramadol 50mg Capsules', 'Restricted Schedule', 'Tramadol Hydrochloride',
         'Controlled opioid analgesic — strictly excluded from online commerce under Nigerian regulations.',
-        '/src/assets/images/prod_tramadol_restricted.jpg',
+        '/images/prod_tramadol_restricted.jpg',
         'Blister of 10 Capsules', 'Controlled Substances', 1, 1,
         'PROHIBITED_CONTROLLED', 'PAUSED', 'UNAVAILABLE', NULL, 0, ?,
         'Controlled drug: cannot be purchased or delivered online.', ?, ?)`,

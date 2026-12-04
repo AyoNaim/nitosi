@@ -82,7 +82,7 @@ export function loadAuthUserById(userId: string): AuthUser | null {
   const row = db
     .prepare(
       `SELECT u.id, u.email, u.full_name, u.phone, u.role, u.default_area, u.saved_address,
-              u.notify_sms, u.notify_email, u.is_suspended,
+              u.notify_sms, u.notify_email, u.is_suspended, u.is_ussd_guest,
               m.organisation_id, o.name as organisation_name
        FROM users u
        LEFT JOIN organisation_memberships m ON m.user_id = u.id
@@ -93,7 +93,7 @@ export function loadAuthUserById(userId: string): AuthUser | null {
     .get(userId) as
     | {
         id: string;
-        email: string;
+        email: string | null;
         full_name: string;
         phone: string;
         role: UserRole;
@@ -102,18 +102,19 @@ export function loadAuthUserById(userId: string): AuthUser | null {
         notify_sms: number;
         notify_email: number;
         is_suspended: number;
+        is_ussd_guest: number;
         organisation_id: string | null;
         organisation_name: string | null;
       }
     | undefined;
 
-  if (!row || row.is_suspended === 1) {
+  if (!row || row.is_suspended === 1 || row.is_ussd_guest === 1) {
     return null;
   }
 
   return {
     id: row.id,
-    email: row.email,
+    email: row.email || '',
     fullName: row.full_name,
     phone: row.phone,
     role: row.role,

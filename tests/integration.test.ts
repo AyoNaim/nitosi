@@ -904,11 +904,155 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
       });
       expect(oauthOrder.status).toBe(201);
       expect(oauthOrder.data.order.customerPhone).toBe('+234 803 555 0199');
+
+      // 5. Existing Google-linked account rejects hijacking from a different Google sub
+      const conflictUrl = await reqJson<{ state: string }>('/api/auth/google/url?returnRoute=account');
+      const conflictOutcome = await handleGoogleCallback(
+        { code: 'auth-code-conflict', state: conflictUrl.data.state },
+        {
+          fetchFn: async () =>
+            new Response(JSON.stringify({ id_token: 'mock.jwt.token' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          verifyIdTokenFn: async () => ({
+            sub: 'google-sub-attacker-9999',
+            email: 'pharmacist@oluyolecare.ng',
+            emailVerified: true,
+            name: 'Attacker',
+          }),
+        },
+      );
+      expect(conflictOutcome.status).toBe('ERROR');
     } finally {
       if (prevId === undefined) delete process.env.GOOGLE_CLIENT_ID;
       else process.env.GOOGLE_CLIENT_ID = prevId;
       if (prevSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
       else process.env.GOOGLE_CLIENT_SECRET = prevSecret;
     }
+  });
+
+  it('enforces real merchant discoverability on verification approval, non-demo prominence, and production demo filtering', async () => {
+    // 1. Register a brand-new real merchant kitchen in Osogbo
+    const regRes = await reqJson<{
+      token: string;
+      user: { role: string; organisationId: string };
+    }>('/api/auth/register-merchant', {
+      method: 'POST',
+      body: {
+        fullName: 'Chief Mrs. Abosede Adebayo',
+        email: 'abosede@osunheritagekitchen.ng',
+        password: 'RealKitchen2026!',
+        phone: '+234 803 777 1212',
+        businessName: 'Osun Heritage Kitchen',
+        businessType: 'RESTAURANT',
+        area: 'Oke-Fia',
+        address: '22 Fagbewesa Street, Osogbo',
+        landmark: 'Opposite Oke-Fia Roundabout',
+        tagline: 'Freshly pounded iyan and amala in central Osogbo',
+      },
+    });
+    expect(regRes.status).toBe(201);
+    const realMerchantToken = regRes.data.token;
+    const workspaceRes = await reqJson<{ business: { id: string } }>('/api/merchant/workspace', {
+      token: realMerchantToken,
+    });
+    expect(workspaceRes.status).toBe(200);
+    const realBusinessId = workspaceRes.data.business.id;
+
+    // 2. While PENDING_REVIEW, it MUST NOT appear in public directory or search, even by exact name
+    const prePubList = await reqJson<{ businesses: { id: string }[] }>('/api/businesses');
+    expect(prePubList.data.businesses.some((b) => b.id === realBusinessId)).toBe(false);
+
+    const prePubSearch = await reqJson<{ restaurants: { id: string }[] }>(
+      '/api/search?q=Osun%20Heritage%20Kitchen',
+    );
+    expect(prePubSearch.data.restaurants.some((b) => b.id === realBusinessId)).toBe(false);
+
+    // Merchant edits business profile + adds signature dish while awaiting approval
+    const menuAdd = await reqJson<{ item: { id: string } }>('/api/merchant/menu-items', {
+      method: 'POST',
+      token: realMerchantToken,
+      body: {
+        menuCategory: 'Local Swallows',
+        name: 'Amala & Ewedu Gbegiri Special',
+        description: 'Authentic Osogbo abula served hot',
+        priceNaira: 3800,
+        prepTimeMinutes: 20,
+        isAvailable: true,
+      },
+    });
+    expect(menuAdd.status).toBe(201);
+
+    // 3. Admin approves -> VERIFIED; merchant immediately appears publicly & search indexes item
+    const adminLogin = await reqJson<{ token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'ops.admin@nitosi.ng', password: 'AdminDemo2026!' },
+    });
+    if (adminLogin.status === 200) {
+      adminToken = adminLogin.data.token;
+    }
+
+    const approveRes = await reqJson('/api/admin/businesses/' + realBusinessId + '/verify', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        verificationStatus: 'VERIFIED',
+        hoursVerified: true,
+        reviewNote: 'Verified physical kitchen inspection in Oke-Fia',
+      },
+    });
+    expect(approveRes.status).toBe(200);
+
+    const pubListAfter = await reqJson<{ businesses: { id: string; isDemo: boolean }[] }>('/api/businesses');
+    const foundIdx = pubListAfter.data.businesses.findIndex((b) => b.id === realBusinessId);
+    expect(foundIdx).toBeGreaterThanOrEqual(0);
+    // Real merchant (isDemo: false) MUST rank ahead of demo businesses even with zero prior orders
+    expect(pubListAfter.data.businesses[foundIdx].isDemo).toBe(false);
+    const firstDemoIdx = pubListAfter.data.businesses.findIndex((b) => b.isDemo);
+    if (firstDemoIdx !== -1) {
+      expect(foundIdx).toBeLessThan(firstDemoIdx);
+    }
+
+    // 4. Universal search finds both the verified business and its newly created menu item
+    const itemSearch = await reqJson<{
+      restaurants: { id: string }[];
+      menuItems: { name: string; businessId: string }[];
+    }>('/api/search?q=Ewedu');
+    expect(itemSearch.data.menuItems.some((m) => m.businessId === realBusinessId)).toBe(true);
+
+    const bizSearch = await reqJson<{ restaurants: { id: string }[] }>('/api/search?q=Osun%20Heritage');
+    expect(bizSearch.data.restaurants.some((b) => b.id === realBusinessId)).toBe(true);
+
+    // 5. Production mode hides demo businesses while continuing to showcase real verified merchants
+    const prevEnv = process.env.NODE_ENV;
+    const prevShowDemo = process.env.NITOSI_SHOW_DEMO;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.NITOSI_SHOW_DEMO;
+
+      const prodList = await reqJson<{ businesses: { id: string; isDemo: boolean }[] }>('/api/businesses');
+      expect(prodList.data.businesses.some((b) => b.id === realBusinessId)).toBe(true);
+      expect(prodList.data.businesses.some((b) => b.isDemo)).toBe(false);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevShowDemo === undefined) delete process.env.NITOSI_SHOW_DEMO;
+      else process.env.NITOSI_SHOW_DEMO = prevShowDemo;
+    }
+
+    // 6. Rejecting or suspending immediately hides business from public discovery again
+    const rejectRes = await reqJson('/api/admin/businesses/' + realBusinessId + '/verify', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        verificationStatus: 'REJECTED',
+        hoursVerified: false,
+        reviewNote: 'Needs updated hygiene certificate',
+      },
+    });
+    expect(rejectRes.status).toBe(200);
+
+    const hiddenAfterReject = await reqJson<{ businesses: { id: string }[] }>('/api/businesses');
+    expect(hiddenAfterReject.data.businesses.some((b) => b.id === realBusinessId)).toBe(false);
   });
 });
