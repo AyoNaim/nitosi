@@ -92,8 +92,22 @@ export function logGoogleOAuthStartupDiagnostics(): void {
 function isTrustedRequestHost(host: string): boolean {
   const hostname = host.split(':')[0]?.toLowerCase() || '';
   if (!hostname || hostname === '0.0.0.0') return false;
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.run.app')) {
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.endsWith('.run.app') ||
+    hostname.endsWith('.vercel.app')
+  ) {
     return true;
+  }
+  const vercelHosts = [
+    process.env.VERCEL_URL?.trim(),
+    process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim(),
+  ].filter(Boolean) as string[];
+  for (const vh of vercelHosts) {
+    if (vh.toLowerCase() === hostname) {
+      return true;
+    }
   }
   const envAppUrl = process.env.APP_URL?.trim();
   if (envAppUrl && envAppUrl !== 'MY_APP_URL') {

@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 let dbInstance: DatabaseSync | null = null;
@@ -7,6 +8,13 @@ let dbInstance: DatabaseSync | null = null;
 export function getDbPath(): string {
   if (process.env.NITOSI_DB_PATH) {
     return process.env.NITOSI_DB_PATH;
+  }
+  if (process.env.VERCEL || process.env.VERCEL_ENV) {
+    const tmpDir = os.tmpdir();
+    if (!fs.existsSync(tmpDir)) {
+      fs.mkdirSync(tmpDir, { recursive: true });
+    }
+    return path.join(tmpDir, 'nitosi.sqlite');
   }
   const dataDir = path.resolve(process.cwd(), '.data');
   if (!fs.existsSync(dataDir)) {
