@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { ShieldAlert, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
+import { ShieldAlert, LogOut, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { apiFetch, ApiClientError } from '../../lib/api';
 import {
   describeRegulatoryClassification,
+  describeVerification,
   formatNairaFromKobo,
   formatWatTime,
 } from '../../lib/format';
@@ -11,6 +12,7 @@ import type {
   AuditLogRecord,
   AuthUser,
   BusinessSummary,
+  BusinessVerificationRecord,
   OrderRecord,
   PharmacyProductItem,
   ProductListingStatus,
@@ -21,6 +23,7 @@ import type {
 import { useAuthStore } from '../../stores/authStore';
 import { useToastStore } from '../../stores/toastStore';
 import { NitosiLogo } from '../brand/NitosiLogo';
+import { PrivateVerificationImage } from '../ui/PrivateVerificationImage';
 
 interface AdminOverviewPayload {
   users: {
@@ -34,6 +37,7 @@ interface AdminOverviewPayload {
     created_at: string;
   }[];
   businesses: BusinessSummary[];
+  verificationsByBusinessId?: Record<string, BusinessVerificationRecord | null>;
   pharmacyProducts: PharmacyProductItem[];
   enquiries: {
     id: string;
@@ -79,10 +83,21 @@ export function AdminOperationsView() {
   const [classDraft, setClassDraft] = useState<Record<string, ProductRegulatoryClassification>>({});
   const [statusDraft, setStatusDraft] = useState<Record<string, ProductListingStatus>>({});
   const [reasonDraft, setReasonDraft] = useState<Record<string, string>>({});
+  const [verNoteDraft, setVerNoteDraft] = useState<Record<string, string>>({});
+  const [inspectPhoto, setInspectPhoto] = useState<{ id: string; alt: string } | null>(null);
+
+  const handleLogout = async () => {
+    await logout();
+    queryClient.removeQueries({ queryKey: ['admin-overview'] });
+    queryClient.removeQueries({ queryKey: ['merchant-workspace'] });
+    queryClient.removeQueries({ queryKey: ['my-orders'] });
+    queryClient.removeQueries({ queryKey: ['my-enquiries'] });
+    queryClient.removeQueries({ queryKey: ['my-notifications'] });
+  };
 
   const { data: adminStatus, refetch: refetchStatus } = useQuery({
     queryKey: ['admin-status'],
-    enabled: !isAdmin,
+    enabled: !user,
     queryFn: () => apiFetch<{ hasClaimedAdmin: boolean; passcodeConfigured: boolean }>('/api/auth/admin/status'),
   });
 
@@ -128,10 +143,26 @@ export function AdminOperationsView() {
           reviewNote: vars.reviewNote,
         }),
       }),
-    onSuccess: () => {
+    onSuccess: (_res, vars) => {
       queryClient.invalidateQueries({ queryKey: ['admin-overview'] });
-      queryClient.invalidateQueries({ queryKey: ['public-businesses'] });
-      pushToast({ title: 'Business verification status updated', tone: 'success' });
+      queryClient.invalidateQueries({ queryKey: ['businesses-discovery'] });
+      queryClient.invalidateQueries({ queryKey: ['business-detail'] });
+      queryClient.invalidateQueries({ queryKey: ['home-featured-items'] });
+      queryClient.invalidateQueries({ queryKey: ['merchant-workspace'] });
+      pushToast({
+        title:
+          vars.verificationStatus === 'VERIFIED'
+            ? 'Business approved & live in discovery'
+            : `Business status updated to ${vars.verificationStatus}`,
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'Verification decision failed',
+        detail: err instanceof ApiClientError ? err.message : 'Please try again.',
+        tone: 'error',
+      });
     },
   });
 
@@ -222,6 +253,30 @@ export function AdminOperationsView() {
       pushToast({ title: 'Configuration saved', tone: 'success' });
     },
   });
+
+  if (user && !isAdmin) {
+    return (
+      <div className="mx-auto max-w-md px-5 py-16 sm:px-8">
+        <div className="border border-[#22221F]/20 bg-[#F5F2EA] p-6 sm:p-8 space-y-4">
+          <div className="flex items-center gap-2 text-xs font-medium text-[#7A2E2E]">
+            <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+            <span>Administrator Access Restricted</span>
+          </div>
+          <h1 className="font-editorial text-3xl text-[#22221F]">Operations Console</h1>
+          <p className="text-xs text-[#45443F] leading-relaxed">
+            You are currently signed in as <strong className="text-[#22221F]">{user.email || user.fullName}</strong> ({user.role}). Log out before signing into an administrator account.
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="w-full bg-[#22221F] py-3 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] cursor-pointer"
+          >
+            Sign Out
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!isAdmin) {
     const needsFirstRunClaim = adminStatus && !adminStatus.hasClaimedAdmin && !adminStatus.passcodeConfigured;
@@ -358,7 +413,7 @@ export function AdminOperationsView() {
           </button>
           <button
             type="button"
-            onClick={logout}
+            onClick={() => void handleLogout()}
             className="inline-flex items-center gap-1.5 border border-[#22221F]/25 px-3.5 py-2 text-xs font-medium cursor-pointer"
           >
             <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
@@ -461,93 +516,183 @@ export function AdminOperationsView() {
 
       {tab === 'verifications' && (
         <div className="divide-y divide-[#22221F]/12 border border-[#22221F]/15 bg-[#F5F2EA]">
-          {overview.businesses.map((biz) => (
-            <div key={biz.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
-                  <span className="font-semibold text-[#22221F]">{biz.type}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{biz.area}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-semibold text-[#B86B49]">{biz.verificationStatus}</span>
-                  {biz.isDemo && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono text-[11px] text-[#45443F]">Demo fixture</span>
-                    </>
-                  )}
-                </div>
-                <div className="text-base font-semibold text-[#22221F]">{biz.name}</div>
-                <div className="text-xs text-[#45443F]">
-                  {biz.address} · {biz.phone}
-                </div>
-                {biz.pcnLicenseRef && (
-                  <div className="text-xs font-mono text-[#22221F]">
-                    PCN Ref: {biz.pcnLicenseRef} · {biz.superintendentPharmacist}
-                  </div>
-                )}
-              </div>
+          {[...overview.businesses]
+            .sort((a, b) => {
+              const priority = (s: VerificationStatus) =>
+                s === 'PENDING' || s === 'PENDING_REVIEW'
+                  ? 0
+                  : s === 'RESUBMISSION_REQUIRED'
+                    ? 1
+                    : s === 'UNVERIFIED'
+                      ? 2
+                      : s === 'REJECTED'
+                        ? 3
+                        : s === 'VERIFIED'
+                          ? 4
+                          : 5;
+              return priority(a.verificationStatus) - priority(b.verificationStatus);
+            })
+            .map((biz) => {
+              const ver = overview.verificationsByBusinessId?.[biz.id] ?? null;
+              const statusInfo = describeVerification(biz.verificationStatus);
+              const noteDraft = verNoteDraft[biz.id] ?? '';
 
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    verifyBizMutation.mutate({
-                      id: biz.id,
-                      verificationStatus: 'VERIFIED',
-                      hoursVerified: true,
-                      reviewNote: 'Verified provider credentials and premises details.',
-                    })
-                  }
-                  className="bg-[#2C4A2B] px-3.5 py-2 text-xs font-medium text-[#EDE9DF] cursor-pointer"
-                >
-                  Approve &amp; Verify
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    verifyBizMutation.mutate({
-                      id: biz.id,
-                      verificationStatus: 'PENDING_REVIEW',
-                      hoursVerified: false,
-                      reviewNote: 'Returned for license documentation re-check.',
-                    })
-                  }
-                  className="border border-[#22221F]/30 px-3.5 py-2 text-xs font-medium cursor-pointer"
-                >
-                  Flag Review
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    verifyBizMutation.mutate({
-                      id: biz.id,
-                      verificationStatus: 'REJECTED',
-                      hoursVerified: false,
-                      reviewNote: 'Application declined during Nítòsí verification review.',
-                    })
-                  }
-                  className="border border-[#7A2E2E]/60 px-3.5 py-2 text-xs font-medium text-[#7A2E2E] cursor-pointer"
-                >
-                  Reject
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    verifyBizMutation.mutate({
-                      id: biz.id,
-                      verificationStatus: 'SUSPENDED',
-                      hoursVerified: false,
-                      reviewNote: 'Listing suspended by Nítòsí Operations.',
-                    })
-                  }
-                  className="border border-[#7A2E2E] px-3.5 py-2 text-xs font-medium text-[#7A2E2E] cursor-pointer"
-                >
-                  Suspend
-                </button>
-              </div>
-            </div>
-          ))}
+              return (
+                <div key={biz.id} className="p-5 space-y-4">
+                  <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[#45443F]">
+                        <span className="font-semibold text-[#22221F]">
+                          {ver?.submittedCategory || biz.type}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{ver?.submittedArea || biz.area}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className={`font-semibold ${statusInfo.toneClass}`}>
+                          {biz.verificationStatus} ({statusInfo.label})
+                        </span>
+                        {biz.isDemo && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-[11px] text-[#45443F]">Demo fixture</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-base font-semibold text-[#22221F]">
+                        {ver?.submittedBusinessName || biz.name}
+                      </div>
+                      <div className="text-xs text-[#45443F]">
+                        {ver?.submittedAddress || biz.address} · {ver?.submittedPhone || biz.phone}
+                      </div>
+                      {(ver?.submittedLicenseRef || biz.pcnLicenseRef) && (
+                        <div className="text-xs font-mono text-[#22221F]">
+                          PCN Ref: {ver?.submittedLicenseRef || biz.pcnLicenseRef} ·{' '}
+                          {ver?.submittedPharmacistName || biz.superintendentPharmacist}
+                        </div>
+                      )}
+                      {ver && (
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-[#45443F]">
+                          {ver.submittedAt && <span>Submitted: {formatWatTime(ver.submittedAt)}</span>}
+                          {ver.reviewedAt && <span>Reviewed: {formatWatTime(ver.reviewedAt)}</span>}
+                          {ver.reviewerEmail && <span>By: {ver.reviewerEmail}</span>}
+                        </div>
+                      )}
+                      {ver?.reviewNote && (
+                        <div className="text-xs text-[#45443F] bg-[#EDE9DF] border border-[#22221F]/10 px-3 py-1.5">
+                          Last note: {ver.reviewNote}
+                        </div>
+                      )}
+                    </div>
+
+                    {ver && ver.photos.length > 0 && (
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        {ver.photos.map((photo) => (
+                          <button
+                            key={photo.id}
+                            type="button"
+                            onClick={() =>
+                              setInspectPhoto({
+                                id: photo.id,
+                                alt: `${biz.name} — ${photo.originalFilename}`,
+                              })
+                            }
+                            className="group relative border border-[#22221F]/20 hover:border-[#B86B49] cursor-pointer"
+                            title={`Inspect ${photo.originalFilename}`}
+                          >
+                            <PrivateVerificationImage
+                              photoId={photo.id}
+                              alt={`${biz.name} premises`}
+                              className="h-20 w-28 object-cover"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border-t border-[#22221F]/10 pt-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                    <input
+                      type="text"
+                      value={noteDraft}
+                      onChange={(e) => setVerNoteDraft({ ...verNoteDraft, [biz.id]: e.target.value })}
+                      placeholder="Review note / approval confirmation / rejection reason..."
+                      aria-label={`Verification review note for ${biz.name}`}
+                      className="flex-1 min-w-0 border border-[#22221F]/25 bg-[#EDE9DF] px-3 py-2 text-xs text-[#22221F]"
+                    />
+                    <div className="flex flex-wrap gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={verifyBizMutation.isPending || biz.verificationStatus === 'VERIFIED'}
+                        onClick={() =>
+                          verifyBizMutation.mutate({
+                            id: biz.id,
+                            verificationStatus: 'VERIFIED',
+                            hoursVerified: true,
+                            reviewNote:
+                              noteDraft.trim() || 'Verified business credentials and premises details.',
+                          })
+                        }
+                        className="bg-[#2C4A2B] px-3.5 py-2 text-xs font-medium text-[#EDE9DF] disabled:opacity-40 cursor-pointer"
+                      >
+                        Approve &amp; Verify
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          verifyBizMutation.isPending ||
+                          biz.verificationStatus === 'RESUBMISSION_REQUIRED'
+                        }
+                        onClick={() =>
+                          verifyBizMutation.mutate({
+                            id: biz.id,
+                            verificationStatus: 'RESUBMISSION_REQUIRED',
+                            hoursVerified: false,
+                            reviewNote:
+                              noteDraft.trim() ||
+                              'Please upload clearer premises photographs or update your operating details.',
+                          })
+                        }
+                        className="border border-[#8C4D30] px-3.5 py-2 text-xs font-medium text-[#8C4D30] disabled:opacity-40 cursor-pointer"
+                      >
+                        Request Resubmission
+                      </button>
+                      <button
+                        type="button"
+                        disabled={verifyBizMutation.isPending || biz.verificationStatus === 'REJECTED'}
+                        onClick={() =>
+                          verifyBizMutation.mutate({
+                            id: biz.id,
+                            verificationStatus: 'REJECTED',
+                            hoursVerified: false,
+                            reviewNote:
+                              noteDraft.trim() || 'Application declined during Nítòsí verification review.',
+                          })
+                        }
+                        className="border border-[#7A2E2E]/60 px-3.5 py-2 text-xs font-medium text-[#7A2E2E] disabled:opacity-40 cursor-pointer"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        disabled={verifyBizMutation.isPending || biz.verificationStatus === 'SUSPENDED'}
+                        onClick={() =>
+                          verifyBizMutation.mutate({
+                            id: biz.id,
+                            verificationStatus: 'SUSPENDED',
+                            hoursVerified: false,
+                            reviewNote:
+                              noteDraft.trim() || 'Listing suspended by Nítòsí Operations.',
+                          })
+                        }
+                        className="border border-[#7A2E2E] px-3.5 py-2 text-xs font-medium text-[#7A2E2E] disabled:opacity-40 cursor-pointer"
+                      >
+                        Suspend
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
         </div>
       )}
 
@@ -899,6 +1044,37 @@ export function AdminOperationsView() {
                 </div>
               ))}
             </div>
+          </div>
+        </div>
+      )}
+      {inspectPhoto && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Inspect premises photograph"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#22221F]/75 p-4"
+          onClick={() => setInspectPhoto(null)}
+        >
+          <div
+            className="relative max-w-2xl w-full border border-[#22221F]/25 bg-[#F5F2EA] p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#22221F] truncate">{inspectPhoto.alt}</span>
+              <button
+                type="button"
+                onClick={() => setInspectPhoto(null)}
+                aria-label="Close preview"
+                className="p-1.5 text-[#45443F] hover:text-[#22221F] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <PrivateVerificationImage
+              photoId={inspectPhoto.id}
+              alt={inspectPhoto.alt}
+              className="max-h-[75vh] w-full object-contain bg-[#EDE9DF]"
+            />
           </div>
         </div>
       )}

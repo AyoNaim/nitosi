@@ -34,7 +34,7 @@ export function UniversalSearchView({
   const setActiveArea = useLocationStore((s) => s.setActiveArea);
 
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['universal-search', submittedQuery, activeArea, category, verifiedOnly, openNowOnly],
+    queryKey: ['businesses-discovery', 'search', submittedQuery, activeArea, category, verifiedOnly, openNowOnly],
     queryFn: () => {
       const qs = new URLSearchParams({
         q: submittedQuery,

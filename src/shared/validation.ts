@@ -26,9 +26,9 @@ export const registerMerchantSchema = z.object({
   phone: z.string().trim().min(10).max(20),
   password: z.string().min(8).max(128),
   businessName: z.string().trim().min(2, 'Enter business name').max(120),
-  businessType: z.enum(['PHARMACY', 'RESTAURANT', 'LOCAL_BUSINESS']),
-  area: z.string().trim().min(2).max(60),
-  address: z.string().trim().min(5).max(240),
+  businessType: z.enum(['PHARMACY', 'RESTAURANT', 'LOCAL_BUSINESS']).default('RESTAURANT'),
+  area: z.string().trim().min(2).max(60).optional().default('Oke-Fia'),
+  address: z.string().trim().min(3).max(240).optional().default('Osogbo'),
   landmark: z.string().trim().max(160).optional().default(''),
   pcnLicenseRef: z.string().trim().max(80).optional().default(''),
   superintendentPharmacist: z.string().trim().max(100).optional().default(''),
@@ -179,10 +179,32 @@ export const createSupportTicketSchema = z.object({
   description: z.string().trim().min(10).max(800),
 });
 
+export const submitBusinessVerificationSchema = z.object({
+  businessName: z.string().trim().min(2, 'Enter your business name').max(120),
+  businessCategory: z.enum(['PHARMACY', 'RESTAURANT', 'RETAIL', 'OTHER_LOCAL_BUSINESS']),
+  address: z.string().trim().min(5, 'Enter your street address or operating location').max(240),
+  area: z.string().trim().min(2, 'Select your Osogbo operating area').max(60).default('Oke-Fia'),
+  phone: z.string().trim().min(10, 'Enter a valid business phone number').max(20),
+  photoIds: z
+    .array(z.string().uuid('Invalid photograph reference'))
+    .min(1, 'Upload at least one photograph of your physical business premises')
+    .max(5, 'Attach up to 5 photographs'),
+  pcnLicenseRef: z.string().trim().max(80).optional().default(''),
+  superintendentPharmacist: z.string().trim().max(100).optional().default(''),
+});
+
 export const adminVerifyBusinessSchema = z.object({
-  verificationStatus: z.enum(['VERIFIED', 'PENDING_REVIEW', 'UNVERIFIED', 'REJECTED', 'SUSPENDED']),
-  hoursVerified: z.boolean(),
-  reviewNote: z.string().trim().min(3).max(300),
+  verificationStatus: z.enum([
+    'VERIFIED',
+    'PENDING',
+    'PENDING_REVIEW',
+    'UNVERIFIED',
+    'REJECTED',
+    'RESUBMISSION_REQUIRED',
+    'SUSPENDED',
+  ]),
+  hoursVerified: z.boolean().default(true),
+  reviewNote: z.string().trim().min(3, 'Enter a review note for audit history').max(300),
 });
 
 export const createPurchaseIntentSchema = z.object({

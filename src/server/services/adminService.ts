@@ -9,12 +9,14 @@ import type {
   SupportTicketRecord,
   VerificationStatus,
 } from '../../shared/types';
-import { NotFoundError } from '../middleware/errorHandler';
+import { NotFoundError, ConflictError } from '../middleware/errorHandler';
 import { listBusinesses, mapPharmacyProductRow } from './searchService';
 import { hydrateOrders } from './orderService';
 import { getAnalyticsSummary } from './analyticsService';
-import { expireOverdueEnquiries } from './jobScheduler';
+import { expireOverdueEnquiries, createNotificationSafe } from './jobScheduler';
 import { rebuildSearchIndex } from '../db/seed';
+import { revokeAllUserSessions } from '../middleware/auth';
+import { getLatestVerificationForBusiness } from './verificationService';
 
 export function recordAuditLog(params: {
   actor: AuthUser;
@@ -129,9 +131,15 @@ export function getAdminDashboardOverview() {
 
   const configurations = db.prepare('SELECT * FROM system_configurations ORDER BY key ASC').all();
 
+  const verificationsByBusinessId: Record<string, ReturnType<typeof getLatestVerificationForBusiness>> = {};
+  for (const b of businesses) {
+    verificationsByBusinessId[b.id] = getLatestVerificationForBusiness(b.id);
+  }
+
   return {
     users,
     businesses,
+    verificationsByBusinessId,
     pharmacyProducts,
     enquiries,
     orders,
@@ -202,36 +210,111 @@ export function verifyOrSuspendBusiness(
   },
 ): void {
   const nowIso = new Date().toISOString();
-  withTransaction((db) => {
+  const outcome = withTransaction((db) => {
     const biz = db
-      .prepare('SELECT id, name, pcn_license_ref, superintendent_pharmacist FROM businesses WHERE id = ? LIMIT 1')
+      .prepare(
+        `SELECT id, organisation_id, name, type, area, address, phone, verification_status, pcn_license_ref, superintendent_pharmacist
+         FROM businesses WHERE id = ? LIMIT 1`,
+      )
       .get(businessId) as
-      | { id: string; name: string; pcn_license_ref: string | null; superintendent_pharmacist: string | null }
+      | {
+          id: string;
+          organisation_id: string;
+          name: string;
+          type: string;
+          area: string;
+          address: string;
+          phone: string;
+          verification_status: VerificationStatus;
+          pcn_license_ref: string | null;
+          superintendent_pharmacist: string | null;
+        }
       | undefined;
     if (!biz) throw new NotFoundError('Business not found.');
+
+    if (
+      biz.verification_status === input.verificationStatus &&
+      (input.verificationStatus === 'VERIFIED' ||
+        input.verificationStatus === 'REJECTED' ||
+        input.verificationStatus === 'RESUBMISSION_REQUIRED' ||
+        input.verificationStatus === 'SUSPENDED')
+    ) {
+      throw new ConflictError(
+        `Business is already marked ${input.verificationStatus.toLowerCase().replace(/_/g, ' ')}.`,
+      );
+    }
 
     db.prepare(
       'UPDATE businesses SET verification_status = ?, hours_verified = ?, updated_at = ? WHERE id = ?',
     ).run(input.verificationStatus, input.hoursVerified ? 1 : 0, nowIso, businessId);
 
-    db.prepare(
-      `INSERT INTO business_verifications (
-        id, business_id, submitted_license_ref, submitted_pharmacist_name,
-        reviewer_id, decision_status, review_note, reviewed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      crypto.randomUUID(),
-      businessId,
-      biz.pcn_license_ref || '',
-      biz.superintendent_pharmacist || '',
-      admin.id,
-      input.verificationStatus,
-      input.reviewNote,
-      nowIso,
-    );
+    const pendingRow = db
+      .prepare(
+        `SELECT id FROM business_verifications
+         WHERE business_id = ? AND decision_status IN ('PENDING', 'PENDING_REVIEW')
+         ORDER BY submitted_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(businessId) as { id: string } | undefined;
+
+    if (pendingRow) {
+      db.prepare(
+        `UPDATE business_verifications
+         SET reviewer_id = ?, decision_status = ?, review_note = ?, reviewed_at = ?
+         WHERE id = ?`,
+      ).run(admin.id, input.verificationStatus, input.reviewNote, nowIso, pendingRow.id);
+    } else {
+      db.prepare(
+        `INSERT INTO business_verifications (
+          id, business_id, submitted_business_name, submitted_category, submitted_address, submitted_area, submitted_phone,
+          submitted_license_ref, submitted_pharmacist_name, submitted_by, submitted_at,
+          reviewer_id, decision_status, review_note, reviewed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+      ).run(
+        crypto.randomUUID(),
+        businessId,
+        biz.name,
+        biz.type,
+        biz.address,
+        biz.area,
+        biz.phone,
+        biz.pcn_license_ref || '',
+        biz.superintendent_pharmacist || '',
+        admin.id,
+        input.verificationStatus,
+        input.reviewNote,
+        nowIso,
+      );
+    }
 
     rebuildSearchIndex(db);
+    return biz;
   });
+
+  const db = getDb();
+  const members = db
+    .prepare('SELECT user_id FROM organisation_memberships WHERE organisation_id = ?')
+    .all(outcome.organisation_id) as { user_id: string }[];
+
+  const statusHeadline =
+    input.verificationStatus === 'VERIFIED'
+      ? 'Business verified & live in discovery'
+      : input.verificationStatus === 'RESUBMISSION_REQUIRED'
+        ? 'Additional information requested'
+        : input.verificationStatus === 'REJECTED'
+          ? 'Verification declined'
+          : input.verificationStatus === 'SUSPENDED'
+            ? 'Business listing suspended'
+            : 'Verification status updated';
+
+  for (const m of members) {
+    createNotificationSafe({
+      userId: m.user_id,
+      title: statusHeadline,
+      message: `${outcome.name}: ${input.reviewNote}`,
+      category: 'SYSTEM',
+    });
+  }
 
   recordAuditLog({
     actor: admin,
@@ -248,6 +331,9 @@ export function toggleUserSuspension(admin: AuthUser, userId: string, suspended:
     .prepare('UPDATE users SET is_suspended = ?, updated_at = ? WHERE id = ?')
     .run(suspended ? 1 : 0, new Date().toISOString(), userId);
   if (res.changes === 0) throw new NotFoundError('User not found.');
+  if (suspended) {
+    revokeAllUserSessions(userId);
+  }
   recordAuditLog({
     actor: admin,
     action: suspended ? 'USER_SUSPENDED' : 'USER_RESTORED',

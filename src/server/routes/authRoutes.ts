@@ -3,9 +3,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getDb, withTransaction } from '../db/client';
 import {
+  clearSessionCookie,
   hashPassword,
   loadAuthUserById,
+  rejectIfAuthenticated,
   requireAuth,
+  revokeAuthSession,
+  setSessionCookie,
   signAuthToken,
   verifyPassword,
 } from '../middleware/auth';
@@ -34,6 +38,7 @@ const authLimiter = rateLimit({ keyPrefix: 'auth', windowMs: 60_000, maxRequests
 
 authRouter.post('/register', authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, 'register a new customer account');
     const input = registerCustomerSchema.parse(req.body);
     const db = getDb();
     const existing = db.prepare('SELECT id FROM users WHERE email = ? LIMIT 1').get(input.email);
@@ -68,6 +73,7 @@ authRouter.post('/register', authLimiter, (req, res, next) => {
 
     const user = loadAuthUserById(id)!;
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, user });
   } catch (err) {
     next(err);
@@ -76,6 +82,7 @@ authRouter.post('/register', authLimiter, (req, res, next) => {
 
 authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, 'register a new business account');
     const input = registerMerchantSchema.parse(req.body);
     const nowIso = new Date().toISOString();
 
@@ -92,7 +99,7 @@ authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/(^-|-$)/g, '');
-      const slug = `${baseSlug}-${crypto.randomInt(100, 999)}`;
+      const slug = `${baseSlug || 'business'}-${crypto.randomInt(100, 999)}`;
 
       db.prepare(
         `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -117,13 +124,15 @@ authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
             ? '/images/rest_oriolokun_dining.jpg'
             : '/images/local_odua_botanical.jpg';
 
+      // Newly registered businesses ALWAYS start UNVERIFIED and are hidden from public discovery
+      // until verification details + premises photographs are submitted and approved by an admin.
       db.prepare(
         `INSERT INTO businesses (
           id, organisation_id, slug, name, type, category_label, tagline, description,
           verification_status, pcn_license_ref, superintendent_pharmacist,
           area, address, landmark, latitude, longitude, phone, email, hero_image_url,
           is_featured, hours_verified, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?, ?, ?, 7.7710, 4.5560, ?, ?, ?, 0, 0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'UNVERIFIED', ?, ?, ?, ?, ?, 7.7710, 4.5560, ?, ?, ?, 0, 0, ?, ?)`,
       ).run(
         bizId,
         orgId,
@@ -131,12 +140,12 @@ authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
         input.businessName,
         input.businessType,
         input.businessType === 'PHARMACY'
-          ? 'Community Pharmacy (Pending Verification)'
+          ? 'Community Pharmacy'
           : input.businessType === 'RESTAURANT'
             ? 'Independent Kitchen'
             : 'Local Business',
-        'Newly onboarded Osogbo partner awaiting verification review.',
-        'Provider details submitted for Nítòsí operations verification.',
+        'Newly registered Osogbo business awaiting verification.',
+        'Complete business verification from your dashboard to go live in public discovery.',
         input.pcnLicenseRef || null,
         input.superintendentPharmacist || null,
         input.area,
@@ -161,6 +170,7 @@ authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
 
     const user = loadAuthUserById(result)!;
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, user });
   } catch (err) {
     next(err);
@@ -169,6 +179,7 @@ authRouter.post('/register-merchant', authLimiter, (req, res, next) => {
 
 authRouter.post('/login', authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, 'sign into a different account');
     const input = loginSchema.parse(req.body);
     const db = getDb();
     const row = db
@@ -185,6 +196,7 @@ authRouter.post('/login', authLimiter, (req, res, next) => {
     const user = loadAuthUserById(row.id);
     if (!user) throw new UnauthorizedError('Unable to load account.');
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.json({ token, user });
   } catch (err) {
     next(err);
@@ -209,6 +221,7 @@ const adminClaimOrLoginSchema = z.object({
 
 authRouter.post('/admin/claim', authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, 'sign into operations admin');
     const input = adminClaimOrLoginSchema.parse(req.body);
     const envPasscode = process.env.NITOSI_ADMIN_PASSCODE?.trim();
     const db = getDb();
@@ -237,6 +250,7 @@ authRouter.post('/admin/claim', authLimiter, (req, res, next) => {
 
       const user = loadAuthUserById(adminRow.id)!;
       const token = signAuthToken(user.id, user.role);
+      setSessionCookie(req, res, token);
       res.json({ token, user });
       return;
     }
@@ -283,10 +297,24 @@ authRouter.post('/admin/claim', authLimiter, (req, res, next) => {
 
     const user = loadAuthUserById(userId)!;
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.json({ token, user });
   } catch (err) {
     next(err);
   }
+});
+
+authRouter.get('/session', (req, res) => {
+  res.json({
+    authenticated: Boolean(req.authUser),
+    user: req.authUser ?? null,
+  });
+});
+
+authRouter.post('/logout', (req, res) => {
+  revokeAuthSession(req.authSessionId);
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 authRouter.get('/me', requireAuth, (req, res) => {
@@ -397,6 +425,7 @@ authRouter.get('/google/status', (req, res) => {
 
 authRouter.get('/google/url', authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, 'sign in with Google');
     const returnRoute = typeof req.query.returnRoute === 'string' ? req.query.returnRoute : 'home';
     const intentId = typeof req.query.intentId === 'string' ? req.query.intentId : null;
     const flowMode = req.query.flowMode === 'redirect' ? 'redirect' : 'popup';
@@ -529,8 +558,10 @@ const exchangeSchema = z.object({
 
 authRouter.post('/google/exchange', authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, 'complete another Google sign-in');
     const { code } = exchangeSchema.parse(req.body);
     const result = exchangeGoogleHandoff(code);
+    setSessionCookie(req, res, result.token);
     res.json(result);
   } catch (err) {
     next(err);

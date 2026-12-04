@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth } from '../middleware/auth';
+import { requireRole } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
 import { createOrderSchema } from '../../shared/validation';
 import { createOrder, listCustomerOrders } from '../services/orderService';
@@ -8,12 +8,12 @@ export const orderRouter = Router();
 
 const orderLimiter = rateLimit({ keyPrefix: 'order', windowMs: 60_000, maxRequests: 20 });
 
-orderRouter.get('/mine', requireAuth, (req, res) => {
+orderRouter.get('/mine', requireRole('CUSTOMER'), (req, res) => {
   const orders = listCustomerOrders(req.authUser!.id);
   res.json({ orders });
 });
 
-orderRouter.post('/', requireAuth, orderLimiter, (req, res, next) => {
+orderRouter.post('/', requireRole('CUSTOMER'), orderLimiter, (req, res, next) => {
   try {
     const input = createOrderSchema.parse(req.body);
     const order = createOrder(req.authUser!, {

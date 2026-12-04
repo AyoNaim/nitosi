@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'node:path';
-import { attachOptionalAuth } from './middleware/auth';
+import { attachOptionalAuth, requireAuth } from './middleware/auth';
+import { getAuthorizedVerificationPhoto } from './services/verificationService';
 import { errorHandler } from './middleware/errorHandler';
 import { authRouter } from './routes/authRoutes';
 import { publicRouter } from './routes/publicRoutes';
@@ -48,6 +49,19 @@ export function createApiApp() {
   app.use('/api/admin', adminRouter);
   app.use('/api/purchase-intents', purchaseIntentRouter);
   app.use('/api/ussd', ussdRouter);
+
+  // Private verification photographs: strictly authenticated (Admin OR owning business tenant)
+  app.get('/api/verification-photos/:id', requireAuth, (req, res, next) => {
+    try {
+      const file = getAuthorizedVerificationPhoto(req.authUser!, String(req.params.id));
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Disposition', `inline; filename="${file.filename.replace(/"/g, '')}"`);
+      res.send(file.buffer);
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // Serve manifest cleanly
   app.get('/manifest.webmanifest', (_req, res) => {

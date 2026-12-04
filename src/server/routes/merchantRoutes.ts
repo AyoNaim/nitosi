@@ -1,10 +1,13 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { z } from 'zod';
 import { requireMerchantTenant } from '../middleware/auth';
+import { rateLimit } from '../middleware/rateLimit';
+import { AppError } from '../middleware/errorHandler';
 import {
   createMenuItemSchema,
   createPharmacyProductSchema,
   respondEnquirySchema,
+  submitBusinessVerificationSchema,
   updateBusinessHoursSchema,
   updateBusinessProfileSchema,
   updateOrderStatusSchema,
@@ -21,9 +24,22 @@ import {
 import { listMerchantEnquiries, respondToEnquiry } from '../services/pharmacyService';
 import { listMerchantOrders, transitionMerchantOrderStatus } from '../services/orderService';
 import { updateDeliveryProgress } from '../services/deliveryService';
+import {
+  getMerchantVerificationWorkspace,
+  removeBusinessVerificationPhoto,
+  submitBusinessVerification,
+  uploadBusinessVerificationPhoto,
+} from '../services/verificationService';
+import { MAX_VERIFICATION_IMAGE_BYTES } from '../services/storageService';
 import type { BusinessHour } from '../../shared/types';
 
 export const merchantRouter = Router();
+
+const verificationWriteLimiter = rateLimit({
+  keyPrefix: 'merchant-verify',
+  windowMs: 60_000,
+  maxRequests: 25,
+});
 
 merchantRouter.get('/workspace', (req, res, next) => {
   try {
@@ -32,6 +48,78 @@ merchantRouter.get('/workspace', (req, res, next) => {
     const enquiries = listMerchantEnquiries(organisationId);
     const orders = listMerchantOrders(organisationId);
     res.json({ ...workspace, enquiries, orders });
+  } catch (err) {
+    next(err);
+  }
+});
+
+merchantRouter.get('/verification', (req, res, next) => {
+  try {
+    const { organisationId } = requireMerchantTenant(req);
+    res.json(getMerchantVerificationWorkspace(organisationId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+merchantRouter.post(
+  '/verification/photos',
+  verificationWriteLimiter,
+  express.raw({
+    type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'],
+    limit: MAX_VERIFICATION_IMAGE_BYTES + 1024,
+  }),
+  (req, res, next) => {
+    try {
+      const { user, organisationId } = requireMerchantTenant(req);
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        throw new AppError(
+          400,
+          'INVALID_IMAGE_UPLOAD',
+          'Upload a valid JPEG, PNG, or WebP photograph (up to 5 MB).',
+        );
+      }
+      const rawName = req.headers['x-filename'];
+      const filename =
+        typeof rawName === 'string' && rawName.trim()
+          ? decodeURIComponent(rawName.trim())
+          : 'premises.jpg';
+
+      const photo = uploadBusinessVerificationPhoto({
+        organisationId,
+        userId: user.id,
+        buffer: req.body,
+        declaredMimeType: typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+        originalFilename: filename,
+      });
+      res.status(201).json({ photo });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+merchantRouter.delete('/verification/photos/:id', verificationWriteLimiter, (req, res, next) => {
+  try {
+    const { organisationId } = requireMerchantTenant(req);
+    removeBusinessVerificationPhoto(organisationId, String(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+merchantRouter.post('/verification', verificationWriteLimiter, (req, res, next) => {
+  try {
+    const { user, organisationId } = requireMerchantTenant(req);
+    const input = submitBusinessVerificationSchema.parse(req.body);
+    const verification = submitBusinessVerification({
+      organisationId,
+      userId: user.id,
+      input,
+    });
+    const workspace = getMerchantBusiness(organisationId);
+    res.status(200).json({ verification, business: workspace.business });
   } catch (err) {
     next(err);
   }

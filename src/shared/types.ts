@@ -2,7 +2,20 @@ export type UserRole = 'CUSTOMER' | 'MERCHANT_OWNER' | 'MERCHANT_STAFF' | 'ADMIN
 
 export type BusinessType = 'PHARMACY' | 'RESTAURANT' | 'LOCAL_BUSINESS';
 
-export type VerificationStatus = 'VERIFIED' | 'PENDING_REVIEW' | 'UNVERIFIED' | 'REJECTED' | 'SUSPENDED';
+export type VerificationStatus =
+  | 'UNVERIFIED'
+  | 'PENDING'
+  | 'PENDING_REVIEW'
+  | 'VERIFIED'
+  | 'REJECTED'
+  | 'RESUBMISSION_REQUIRED'
+  | 'SUSPENDED';
+
+export type BusinessCategoryChoice =
+  | 'PHARMACY'
+  | 'RESTAURANT'
+  | 'RETAIL'
+  | 'OTHER_LOCAL_BUSINESS';
 
 export type AvailabilityConfidence =
   | 'PROVIDER_CONFIRMED'
@@ -79,6 +92,35 @@ export interface BusinessHour {
   isClosed: boolean;
 }
 
+export interface VerificationPhotoRecord {
+  id: string;
+  businessId: string;
+  verificationId: string | null;
+  originalFilename: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface BusinessVerificationRecord {
+  id: string;
+  businessId: string;
+  submittedBusinessName: string;
+  submittedCategory: string;
+  submittedAddress: string;
+  submittedArea: string;
+  submittedPhone: string;
+  submittedLicenseRef: string;
+  submittedPharmacistName: string;
+  decisionStatus: VerificationStatus;
+  reviewNote: string;
+  reviewerId: string | null;
+  reviewerEmail?: string | null;
+  submittedAt: string | null;
+  reviewedAt: string | null;
+  photos: VerificationPhotoRecord[];
+}
+
 export interface BusinessSummary {
   id: string;
   organisationId: string;
@@ -105,6 +147,13 @@ export interface BusinessSummary {
   isOpenNow: boolean;
   hours: BusinessHour[];
   averageResponseMinutes: number | null;
+  createdAt?: string;
+}
+
+export interface PaginatedBusinessesResponse {
+  businesses: BusinessSummary[];
+  nextCursor: string | null;
+  hasMore: boolean;
 }
 
 export interface PharmacyProductItem {

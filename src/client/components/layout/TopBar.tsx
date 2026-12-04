@@ -7,13 +7,18 @@ import { NitosiLogo } from '../brand/NitosiLogo';
 export type AppRoute =
   | 'home'
   | 'search'
+  | 'businesses'
   | 'pharmacies'
   | 'restaurants'
   | 'business-detail'
   | 'account'
   | 'merchant'
+  | 'merchant-verify'
   | 'admin'
-  | 'architecture';
+  | 'architecture'
+  | 'login'
+  | 'register'
+  | 'register-merchant';
 
 interface TopBarProps {
   currentRoute: AppRoute;
@@ -30,7 +35,8 @@ export function TopBar({ currentRoute, onNavigate, onOpenAuth }: TopBarProps) {
   const cartCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
 
   const navItems: { id: AppRoute; label: string }[] = [
-    { id: 'search', label: 'Discover' },
+    { id: 'search', label: 'Search' },
+    { id: 'businesses', label: 'Businesses' },
     { id: 'pharmacies', label: 'Pharmacies' },
     { id: 'restaurants', label: 'Restaurants' },
     { id: 'account', label: 'My Orders' },
@@ -59,11 +65,12 @@ export function TopBar({ currentRoute, onNavigate, onOpenAuth }: TopBarProps) {
         </button>
 
         {/* Zone 2: Concise Desktop Links */}
-        <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-6 lg:gap-7 text-sm font-medium text-[#45443F]">
+        <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-5 lg:gap-7 text-sm font-medium text-[#45443F]">
           {navItems.map((item) => {
             const active =
               currentRoute === item.id ||
-              (item.id === 'pharmacies' && currentRoute === 'business-detail');
+              (item.id === 'merchant' && currentRoute === 'merchant-verify') ||
+              (item.id === 'businesses' && currentRoute === 'business-detail');
             return (
               <button
                 key={item.id}
@@ -133,7 +140,7 @@ export function TopBar({ currentRoute, onNavigate, onOpenAuth }: TopBarProps) {
         </div>
       </div>
 
-      {/* Clean mobile dropdown menu (provides access to For Business & My Orders) */}
+      {/* Clean mobile dropdown menu (provides access to Businesses, For Business & My Orders) */}
       {mobileMenuOpen && (
         <nav
           aria-label="Mobile navigation"

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth } from '../middleware/auth';
+import { requireRole } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
 import { createEnquirySchema } from '../../shared/validation';
 import {
@@ -12,12 +12,12 @@ export const enquiryRouter = Router();
 
 const enquiryLimiter = rateLimit({ keyPrefix: 'enquiry', windowMs: 60_000, maxRequests: 20 });
 
-enquiryRouter.get('/mine', requireAuth, (req, res) => {
+enquiryRouter.get('/mine', requireRole('CUSTOMER'), (req, res) => {
   const enquiries = listCustomerEnquiries(req.authUser!.id);
   res.json({ enquiries });
 });
 
-enquiryRouter.post('/', requireAuth, enquiryLimiter, (req, res, next) => {
+enquiryRouter.post('/', requireRole('CUSTOMER'), enquiryLimiter, (req, res, next) => {
   try {
     const input = createEnquirySchema.parse(req.body);
     const enquiry = createAvailabilityEnquiry(req.authUser!, {
@@ -34,7 +34,7 @@ enquiryRouter.post('/', requireAuth, enquiryLimiter, (req, res, next) => {
   }
 });
 
-enquiryRouter.post('/:id/cancel', requireAuth, (req, res, next) => {
+enquiryRouter.post('/:id/cancel', requireRole('CUSTOMER'), (req, res, next) => {
   try {
     const enquiry = cancelCustomerEnquiry(req.authUser!.id, String(req.params.id));
     res.json({ enquiry });

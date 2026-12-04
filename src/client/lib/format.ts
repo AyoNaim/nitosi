@@ -131,12 +131,18 @@ export function describeVerification(v: VerificationStatus): {
   switch (v) {
     case 'VERIFIED':
       return { label: 'Verified Osogbo provider', toneClass: 'text-[#2C4A2B]' };
+    case 'PENDING':
     case 'PENDING_REVIEW':
-      return { label: 'Verification in review', toneClass: 'text-[#8C4D30]' };
+      return { label: 'Verification under review', toneClass: 'text-[#8C4D30]' };
+    case 'RESUBMISSION_REQUIRED':
+      return { label: 'Resubmission required', toneClass: 'text-[#8C4D30]' };
+    case 'REJECTED':
+      return { label: 'Verification declined', toneClass: 'text-[#7A2E2E]' };
     case 'SUSPENDED':
       return { label: 'Suspended listing', toneClass: 'text-[#7A2E2E]' };
+    case 'UNVERIFIED':
     default:
-      return { label: 'Unverified listing', toneClass: 'text-[#45443F]' };
+      return { label: 'Not verified yet', toneClass: 'text-[#45443F]' };
   }
 }
 

@@ -1,4 +1,4 @@
-import { Check, Clock, HelpCircle, AlertCircle, ShieldCheck } from 'lucide-react';
+import { Check, Clock, HelpCircle, AlertCircle, ShieldCheck, ShieldAlert } from 'lucide-react';
 import type { AvailabilityConfidence, VerificationStatus } from '../../../shared/types';
 import { describeConfidence, describeVerification } from '../../lib/format';
 
@@ -31,10 +31,19 @@ export function VerificationLabel({
   isOpenNow?: boolean;
 }) {
   const info = describeVerification(status);
+  const Icon =
+    status === 'VERIFIED'
+      ? ShieldCheck
+      : status === 'PENDING' || status === 'PENDING_REVIEW'
+        ? Clock
+        : status === 'REJECTED' || status === 'RESUBMISSION_REQUIRED' || status === 'SUSPENDED'
+          ? ShieldAlert
+          : AlertCircle;
+
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
       <span className={`inline-flex items-center gap-1.5 font-medium whitespace-nowrap ${info.toneClass}`}>
-        <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>{info.label}</span>
       </span>
       {hoursVerified && (

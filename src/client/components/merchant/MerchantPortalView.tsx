@@ -16,23 +16,34 @@ import type {
   AvailabilityEnquiryRecord,
   BusinessHour,
   BusinessSummary,
+  BusinessVerificationRecord,
   MenuItemRecord,
   OrderRecord,
   OrderStatus,
   PharmacyProductItem,
+  VerificationPhotoRecord,
+  VerificationStatus,
 } from '../../../shared/types';
 import { useAuthStore } from '../../stores/authStore';
 import { useToastStore } from '../../stores/toastStore';
 import { ConfidenceLabel, VerificationLabel } from '../ui/StatusLabel';
+import { BusinessVerificationPanel } from './BusinessVerificationPanel';
 
 interface MerchantPortalViewProps {
   onOpenAuth: (tab?: 'login' | 'register' | 'merchant') => void;
+  defaultOpenVerify?: boolean;
+  onNavigateDashboard?: () => void;
 }
 
 interface WorkspacePayload {
   business: BusinessSummary;
   pharmacyProducts: PharmacyProductItem[];
   menuItems: MenuItemRecord[];
+  verification: {
+    verificationStatus: VerificationStatus;
+    latestVerification: BusinessVerificationRecord | null;
+    draftPhotos: VerificationPhotoRecord[];
+  };
   analytics: {
     totalEnquiries: number;
     confirmedEnquiries: number;
@@ -44,7 +55,11 @@ interface WorkspacePayload {
   orders: OrderRecord[];
 }
 
-export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
+export function MerchantPortalView({
+  onOpenAuth,
+  defaultOpenVerify = false,
+  onNavigateDashboard,
+}: MerchantPortalViewProps) {
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
   const pushToast = useToastStore((s) => s.pushToast);
@@ -52,6 +67,15 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
 
   const isMerchant = user?.role === 'MERCHANT_OWNER' || user?.role === 'MERCHANT_STAFF';
   const [section, setSection] = useState<'orders' | 'enquiries' | 'catalogue' | 'profile' | 'hours'>('orders');
+
+  const handleLogout = async () => {
+    await logout();
+    queryClient.removeQueries({ queryKey: ['merchant-workspace'] });
+    queryClient.removeQueries({ queryKey: ['my-orders'] });
+    queryClient.removeQueries({ queryKey: ['my-enquiries'] });
+    queryClient.removeQueries({ queryKey: ['my-notifications'] });
+    queryClient.removeQueries({ queryKey: ['admin-overview'] });
+  };
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['merchant-workspace', user?.organisationId],
@@ -318,7 +342,7 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
     },
   });
 
-  if (!isMerchant) {
+  if (!user) {
     return (
       <div className="mx-auto max-w-[780px] px-5 py-16 sm:px-8 text-center space-y-5">
         <div className="text-xs font-medium text-[#B86B49]">Nítòsí Business Workspace</div>
@@ -326,8 +350,8 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
           Merchant &amp; Pharmacy Desk
         </h1>
         <p className="text-sm text-[#45443F] max-w-[50ch] mx-auto">
-          Sign in with an authorised pharmacy or restaurant account to verify prescriptions, respond to
-          availability enquiries, fulfil paid orders, and manage your Osogbo storefront.
+          Sign in with an authorised business account to complete verification, respond to customer
+          enquiries, fulfil paid orders, and manage your Osogbo storefront.
         </p>
         <div className="flex flex-wrap justify-center gap-3 pt-2">
           <button
@@ -342,8 +366,43 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
             onClick={() => onOpenAuth('merchant')}
             className="border border-[#22221F] px-6 py-3 text-xs font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] cursor-pointer"
           >
-            Apply as a New Business
+            Register Business Account
           </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isMerchant) {
+    return (
+      <div className="mx-auto max-w-[640px] px-5 py-16 sm:px-8">
+        <div className="border border-[#22221F]/20 bg-[#F5F2EA] p-6 sm:p-8 space-y-4">
+          <div className="text-xs font-medium text-[#B86B49]">Single-Account Policy</div>
+          <h1 className="font-editorial text-3xl text-[#22221F]">
+            You are signed in as {user.role === 'ADMIN' ? 'an administrator' : 'an individual customer'}
+          </h1>
+          <p className="text-xs text-[#45443F] leading-relaxed">
+            Signed in as <span className="font-medium text-[#22221F]">{user.email || user.fullName}</span>.
+            Nítòsí enforces one account identity per user, so log out before signing into or registering a separate business account.
+          </p>
+          <div className="flex flex-wrap gap-3 pt-2">
+            {onNavigateDashboard && (
+              <button
+                type="button"
+                onClick={onNavigateDashboard}
+                className="bg-[#22221F] px-5 py-2.5 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] cursor-pointer"
+              >
+                Go to My Dashboard
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="border border-[#22221F] px-5 py-2.5 text-xs font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] cursor-pointer"
+            >
+              Sign Out to Switch
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -366,7 +425,7 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
     );
   }
 
-  const { business, analytics, enquiries, orders, pharmacyProducts, menuItems } = data;
+  const { business, analytics, enquiries, orders, pharmacyProducts, menuItems, verification } = data;
   const isPharmacy = business.type === 'PHARMACY';
 
   const tabs: { id: 'orders' | 'enquiries' | 'catalogue' | 'profile' | 'hours'; label: string }[] = isPharmacy
@@ -379,7 +438,7 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
       ]
     : [
         { id: 'orders', label: `Order Desk (${orders.length})` },
-        { id: 'catalogue', label: 'Menu Management' },
+        { id: 'catalogue', label: business.type === 'RESTAURANT' ? 'Menu Management' : 'Catalogue / Offerings' },
         { id: 'profile', label: 'Business Profile' },
         { id: 'hours', label: 'Operating Hours' },
       ];
@@ -390,7 +449,7 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#22221F]/12 pb-6">
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-[#B86B49]">
-            Nítòsí Business · Tenant-Isolated Workspace ({business.type})
+            Nítòsí Business · Tenant-Isolated Workspace ({business.categoryLabel})
           </div>
           <h1 className="font-editorial text-4xl text-[#22221F]">{business.name}</h1>
           <VerificationLabel
@@ -401,13 +460,26 @@ export function MerchantPortalView({ onOpenAuth }: MerchantPortalViewProps) {
         </div>
         <button
           type="button"
-          onClick={logout}
+          onClick={() => void handleLogout()}
           className="inline-flex items-center gap-2 border border-[#22221F]/25 px-4 py-2 text-xs font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] self-start cursor-pointer"
         >
           <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Sign Out</span>
         </button>
       </div>
+
+      {/* Prominent Business Verification Onboarding & Status Banner */}
+      <BusinessVerificationPanel
+        business={business}
+        verification={
+          verification || {
+            verificationStatus: business.verificationStatus,
+            latestVerification: null,
+            draftPhotos: [],
+          }
+        }
+        defaultOpen={defaultOpenVerify}
+      />
 
       {/* Key Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

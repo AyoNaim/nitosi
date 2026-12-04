@@ -4,7 +4,7 @@ import { MotionConfig } from 'motion/react';
 import { TopBar, type AppRoute } from './client/components/layout/TopBar';
 import { Footer, type CustomerInfoTopic } from './client/components/layout/Footer';
 import { MobileBottomNav } from './client/components/layout/MobileBottomNav';
-import { AuthModal } from './client/components/layout/AuthModal';
+import { AuthModal, AuthPanel } from './client/components/layout/AuthModal';
 import { CartDrawer } from './client/components/layout/CartDrawer';
 import { InfoSheetModal } from './client/components/layout/InfoSheetModal';
 import { ToastContainer } from './client/components/layout/ToastContainer';
@@ -31,14 +31,26 @@ import type {
   SafeReturnRoute,
 } from './shared/types';
 
-const queryClient = new QueryClient({
+export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      staleTime: 20_000,
+      staleTime: 60_000,
+      gcTime: 5 * 60_000,
+      refetchOnWindowFocus: false,
       retry: 1,
     },
   },
 });
+
+const AUTH_SENSITIVE_ROUTES = new Set<AppRoute>([
+  'account',
+  'merchant',
+  'merchant-verify',
+  'admin',
+  'login',
+  'register',
+  'register-merchant',
+]);
 
 function toSafeReturnRoute(route: AppRoute): SafeReturnRoute {
   if (
@@ -54,10 +66,118 @@ function toSafeReturnRoute(route: AppRoute): SafeReturnRoute {
   return 'home';
 }
 
+function getDashboardRouteForUser(user: AuthUser): AppRoute {
+  if (user.role === 'ADMIN') return 'admin';
+  if (user.role === 'MERCHANT_OWNER' || user.role === 'MERCHANT_STAFF') return 'merchant';
+  return 'account';
+}
+
+function routeToPath(route: AppRoute, slug?: string | null): string {
+  switch (route) {
+    case 'home':
+      return '/';
+    case 'search':
+      return '/search';
+    case 'businesses':
+      return '/businesses';
+    case 'pharmacies':
+      return '/pharmacies';
+    case 'restaurants':
+      return '/restaurants';
+    case 'business-detail':
+      return slug ? `/business/${encodeURIComponent(slug)}` : '/businesses';
+    case 'account':
+      return '/account';
+    case 'merchant':
+      return '/merchant';
+    case 'merchant-verify':
+      return '/merchant/verify';
+    case 'admin':
+      return '/admin';
+    case 'architecture':
+      return '/architecture';
+    case 'login':
+      return '/login';
+    case 'register':
+      return '/register';
+    case 'register-merchant':
+      return '/register-merchant';
+  }
+}
+
+function parseLocationToRoute(
+  pathname: string,
+  search: string,
+): { route: AppRoute; slug: string | null } {
+  const params = new URLSearchParams(search);
+  const bizParam = params.get('business');
+  const viewParam = params.get('view') as AppRoute | null;
+
+  if (bizParam) {
+    return { route: 'business-detail', slug: bizParam };
+  }
+
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  if (normalized.startsWith('/business/')) {
+    const slug = decodeURIComponent(normalized.slice('/business/'.length));
+    if (slug) return { route: 'business-detail', slug };
+  }
+
+  switch (normalized) {
+    case '/search':
+      return { route: 'search', slug: null };
+    case '/businesses':
+      return { route: 'businesses', slug: null };
+    case '/pharmacies':
+      return { route: 'pharmacies', slug: null };
+    case '/restaurants':
+      return { route: 'restaurants', slug: null };
+    case '/account':
+      return { route: 'account', slug: null };
+    case '/merchant':
+      return { route: 'merchant', slug: null };
+    case '/merchant/verify':
+      return { route: 'merchant-verify', slug: null };
+    case '/admin':
+      return { route: 'admin', slug: null };
+    case '/architecture':
+      return { route: 'architecture', slug: null };
+    case '/login':
+      return { route: 'login', slug: null };
+    case '/register':
+      return { route: 'register', slug: null };
+    case '/register-merchant':
+      return { route: 'register-merchant', slug: null };
+  }
+
+  if (
+    viewParam &&
+    [
+      'home',
+      'search',
+      'businesses',
+      'pharmacies',
+      'restaurants',
+      'account',
+      'merchant',
+      'merchant-verify',
+      'admin',
+      'login',
+      'register',
+      'register-merchant',
+    ].includes(viewParam)
+  ) {
+    return { route: viewParam, slug: null };
+  }
+
+  return { route: 'home', slug: null };
+}
+
 function AppShell() {
-  const [route, setRoute] = useState<AppRoute>('home');
+  const initialLocation = parseLocationToRoute(window.location.pathname, window.location.search);
+  const [route, setRoute] = useState<AppRoute>(initialLocation.route);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(initialLocation.slug);
   const [prefillProductId, setPrefillProductId] = useState<string | null>(null);
   const [prefillQuery, setPrefillQuery] = useState<string | null>(null);
 
@@ -66,15 +186,30 @@ function AppShell() {
   const [authModalTab, setAuthModalTab] = useState<'login' | 'register' | 'merchant'>('login');
   const [infoTopic, setInfoTopic] = useState<CustomerInfoTopic | null>(null);
 
+  const user = useAuthStore((s) => s.user);
+  const isHydrated = useAuthStore((s) => s.isHydrated);
+  const setSession = useAuthStore((s) => s.setSession);
+  const setHydrated = useAuthStore((s) => s.setHydrated);
   const cartOpen = useCartStore((s) => s.isOpen);
   const restoreIntentCheckout = useCartStore((s) => s.restoreIntentCheckout);
-  const setSession = useAuthStore((s) => s.setSession);
   const clearPendingIntent = useIntentStore((s) => s.clearPendingIntent);
   const setEnquiryDraft = useIntentStore((s) => s.setEnquiryDraft);
   const pushToast = useToastStore((s) => s.pushToast);
 
-  const navigate = useCallback((nextRoute: AppRoute) => {
+  const navigate = useCallback((nextRoute: AppRoute, options?: { replace?: boolean; slug?: string | null }) => {
+    const nextSlug = options?.slug !== undefined ? options.slug : undefined;
+    if (nextSlug !== undefined) {
+      setSelectedSlug(nextSlug);
+    }
     setRoute(nextRoute);
+    const targetPath = routeToPath(nextRoute, nextSlug);
+    if (window.location.pathname !== targetPath || window.location.search) {
+      if (options?.replace) {
+        window.history.replaceState({}, '', targetPath);
+      } else {
+        window.history.pushState({}, '', targetPath);
+      }
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
@@ -83,10 +218,28 @@ function AppShell() {
       setSelectedSlug(slug);
       setPrefillProductId(prodId ?? null);
       setPrefillQuery(queryText ?? null);
-      navigate('business-detail');
+      navigate('business-detail', { slug });
     },
     [navigate],
   );
+
+  // Sync browser back/forward navigation
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseLocationToRoute(window.location.pathname, window.location.search);
+      setSelectedSlug(parsed.slug);
+      setRoute(parsed.route);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Scenario C: Authenticated users navigating to /login are redirected immediately to their dashboard preserving session
+  useEffect(() => {
+    if (isHydrated && user && route === 'login') {
+      navigate(getDashboardRouteForUser(user), { replace: true });
+    }
+  }, [isHydrated, user, route, navigate]);
 
   const resumePendingIntent = useCallback(
     async (intentId: string) => {
@@ -120,7 +273,7 @@ function AppShell() {
           });
           clearPendingIntent();
           setSelectedSlug(res.intent.businessSlug);
-          navigate('business-detail');
+          navigate('business-detail', { slug: res.intent.businessSlug });
           if (res.warnings.length > 0) {
             pushToast({ title: 'Enquiry notice', detail: res.warnings[0] });
           } else {
@@ -152,8 +305,10 @@ function AppShell() {
 
         if (res.intent.returnRoute === 'business-detail' && res.intent.businessSlug) {
           setSelectedSlug(res.intent.businessSlug);
+          navigate('business-detail', { slug: res.intent.businessSlug });
+        } else {
+          navigate(res.intent.returnRoute || 'home');
         }
-        navigate(res.intent.returnRoute || 'home');
 
         restoreIntentCheckout({
           mode: res.intent.intentType === 'DIRECT_CHECKOUT' ? 'direct' : 'basket',
@@ -197,7 +352,9 @@ function AppShell() {
     [clearPendingIntent, navigate, pushToast, restoreIntentCheckout, setEnquiryDraft],
   );
 
+  // Hydrate persistent HttpOnly cookie session + handle Google OAuth return callbacks on boot
   useEffect(() => {
+    let active = true;
     const params = new URLSearchParams(window.location.search);
     const biz = params.get('business');
     const view = params.get('view') as AppRoute | null;
@@ -221,54 +378,59 @@ function AppShell() {
       }
     };
 
-    if (biz) {
-      setSelectedSlug(biz);
-      setRoute('business-detail');
-    } else if (
-      view &&
-      ['home', 'search', 'pharmacies', 'restaurants', 'account', 'merchant', 'admin'].includes(view)
-    ) {
-      setRoute(view);
-    }
-
-    if (googleCancelled) {
-      cleanQueryParams();
-      const pending = useIntentStore.getState().pendingMeta;
-      if (pending?.businessSlug && (view === 'business-detail' || pending.returnRoute === 'business-detail')) {
-        setSelectedSlug(pending.businessSlug);
-        setRoute('business-detail');
+    const bootSessionAndOAuth = async () => {
+      try {
+        const sessionRes = await apiFetch<{ authenticated: boolean; user: AuthUser | null }>(
+          '/api/auth/session',
+        );
+        if (active && sessionRes.authenticated && sessionRes.user) {
+          setSession(null, sessionRes.user);
+        }
+      } catch {
+        // Ignore network failure cleanly; route remains unauthenticated
       }
-      pushToast({
-        title: 'Google sign-in cancelled',
-        detail: 'Your saved item or basket is still waiting for you.',
-      });
-      return;
-    }
 
-    if (googleError) {
-      cleanQueryParams();
-      pushToast({
-        title: 'Google sign-in unavailable',
-        detail: googleError,
-        tone: 'error',
-      });
-      return;
-    }
+      if (googleCancelled) {
+        cleanQueryParams();
+        const pending = useIntentStore.getState().pendingMeta;
+        if (pending?.businessSlug && (view === 'business-detail' || pending.returnRoute === 'business-detail')) {
+          setSelectedSlug(pending.businessSlug);
+          setRoute('business-detail');
+        }
+        pushToast({
+          title: 'Google sign-in cancelled',
+          detail: 'Your saved item or basket is still waiting for you.',
+        });
+        if (active) setHydrated(true);
+        return;
+      }
 
-    if (googleCode) {
-      cleanQueryParams();
-      apiFetch<{
-        token: string;
-        user: AuthUser;
-        intentId: string | null;
-        returnRoute: SafeReturnRoute;
-        isNewAccount: boolean;
-        linkedExistingAccount: boolean;
-      }>('/api/auth/google/exchange', {
-        method: 'POST',
-        body: JSON.stringify({ code: googleCode }),
-      })
-        .then(async (data) => {
+      if (googleError) {
+        cleanQueryParams();
+        pushToast({
+          title: 'Google sign-in unavailable',
+          detail: googleError,
+          tone: 'error',
+        });
+        if (active) setHydrated(true);
+        return;
+      }
+
+      if (googleCode) {
+        cleanQueryParams();
+        try {
+          const data = await apiFetch<{
+            token: string;
+            user: AuthUser;
+            intentId: string | null;
+            returnRoute: SafeReturnRoute;
+            isNewAccount: boolean;
+            linkedExistingAccount: boolean;
+          }>('/api/auth/google/exchange', {
+            method: 'POST',
+            body: JSON.stringify({ code: googleCode }),
+          });
+          if (!active) return;
           setSession(data.token, data.user);
           pushToast({
             title: data.linkedExistingAccount
@@ -276,90 +438,174 @@ function AppShell() {
               : `Signed in as ${data.user.fullName}`,
             tone: 'success',
           });
-          const pendingId = data.intentId || paramIntentId || useIntentStore.getState().pendingMeta?.intentId;
+          const pendingId =
+            data.intentId || paramIntentId || useIntentStore.getState().pendingMeta?.intentId;
           if (pendingId) {
             await resumePendingIntent(pendingId);
           } else if (data.user.role === 'MERCHANT_OWNER' || data.user.role === 'MERCHANT_STAFF') {
-            navigate('merchant');
+            navigate('merchant', { replace: true });
           } else if (data.user.role === 'ADMIN') {
-            navigate('admin');
+            navigate('admin', { replace: true });
           } else if (data.returnRoute) {
-            navigate(data.returnRoute);
+            navigate(data.returnRoute, { replace: true });
           }
-        })
-        .catch((err) => {
+        } catch (err) {
           pushToast({
             title: 'Google sign-in failed',
             detail: err instanceof ApiClientError ? err.message : 'Unable to complete sign-in.',
             tone: 'error',
           });
-        });
-    }
-  }, [navigate, pushToast, resumePendingIntent, setSession]);
+        }
+      }
+
+      if (active) setHydrated(true);
+    };
+
+    void bootSessionAndOAuth();
+    return () => {
+      active = false;
+    };
+  }, [navigate, pushToast, resumePendingIntent, setHydrated, setSession]);
 
   const openAuth = (tab: 'login' | 'register' | 'merchant' = 'login') => {
     setAuthModalTab(tab);
     setAuthModalOpen(true);
   };
 
+  const handleAuthSuccess = async (authedUser: AuthUser) => {
+    const pendingId = useIntentStore.getState().pendingMeta?.intentId;
+    if (pendingId) {
+      await resumePendingIntent(pendingId);
+      return;
+    }
+    navigate(getDashboardRouteForUser(authedUser));
+  };
+
+  // Prevent auth flickering on protected or auth routes until initial session check finishes
+  const showAuthHydrationSkeleton = !isHydrated && AUTH_SENSITIVE_ROUTES.has(route);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#EDE9DF] text-[#22221F] pb-16 md:pb-0">
       <TopBar currentRoute={route} onNavigate={navigate} onOpenAuth={openAuth} />
 
       <main className="flex-1 min-w-0">
-        {route === 'home' && (
-          <HomePage
-            onSearchSubmit={(q) => {
-              setSearchQuery(q);
-              navigate('search');
-            }}
-            onNavigate={navigate}
-            onSelectBusiness={openBusinessDetail}
-            onOpenAuth={openAuth}
-            onOpenProductSheet={setSheetTarget}
-          />
+        {showAuthHydrationSkeleton ? (
+          <div className="mx-auto max-w-[960px] px-5 py-14 sm:px-8 space-y-5" aria-busy="true">
+            <div className="h-12 w-64 bg-[#E4DFD3] animate-pulse" />
+            <div className="h-56 bg-[#E4DFD3] animate-pulse" />
+          </div>
+        ) : (
+          <>
+            {route === 'home' && (
+              <HomePage
+                onSearchSubmit={(q) => {
+                  setSearchQuery(q);
+                  navigate('search');
+                }}
+                onNavigate={navigate}
+                onSelectBusiness={openBusinessDetail}
+                onOpenAuth={openAuth}
+                onOpenProductSheet={setSheetTarget}
+              />
+            )}
+
+            {route === 'search' && (
+              <UniversalSearchView
+                initialQuery={searchQuery}
+                onSelectBusiness={openBusinessDetail}
+                onOpenProductSheet={setSheetTarget}
+              />
+            )}
+
+            {route === 'businesses' && (
+              <DirectoryView
+                initialType="ALL"
+                onSelectBusiness={(slug) => openBusinessDetail(slug)}
+              />
+            )}
+
+            {route === 'pharmacies' && (
+              <DirectoryView
+                initialType="PHARMACY"
+                onSelectBusiness={(slug) => openBusinessDetail(slug)}
+              />
+            )}
+
+            {route === 'restaurants' && (
+              <DirectoryView
+                initialType="RESTAURANT"
+                onSelectBusiness={(slug) => openBusinessDetail(slug)}
+              />
+            )}
+
+            {route === 'business-detail' && selectedSlug && (
+              <BusinessDetailView
+                slug={selectedSlug}
+                prefillProductId={prefillProductId}
+                prefillQuery={prefillQuery}
+                onBack={() => navigate('businesses')}
+                onRequireAuth={() => openAuth('login')}
+                onEnquirySuccess={() => navigate('account')}
+                onOpenProductSheet={setSheetTarget}
+              />
+            )}
+
+            {route === 'account' && (
+              <CustomerAccountView
+                onOpenAuth={openAuth}
+                onSelectBusiness={(slug) => openBusinessDetail(slug)}
+                onNavigateDashboard={() => user && navigate(getDashboardRouteForUser(user))}
+              />
+            )}
+
+            {(route === 'merchant' || route === 'merchant-verify') && (
+              <MerchantPortalView
+                onOpenAuth={openAuth}
+                defaultOpenVerify={route === 'merchant-verify'}
+                onNavigateDashboard={() => user && navigate(getDashboardRouteForUser(user))}
+              />
+            )}
+
+            {route === 'admin' && <AdminOperationsView />}
+
+            {route === 'architecture' && <ArchitectureView />}
+
+            {(route === 'login' || route === 'register' || route === 'register-merchant') && (
+              // Scenario C guard: if authenticated on /login, useEffect redirects immediately; avoid painting login form
+              user && route === 'login' ? (
+                <div className="mx-auto max-w-[540px] px-5 py-16 text-center text-xs text-[#45443F]">
+                  Redirecting to your dashboard...
+                </div>
+              ) : (
+                <div className="mx-auto max-w-lg px-5 py-12 sm:px-8">
+                  <div className="border border-[#22221F]/20 bg-[#EDE9DF] p-5 sm:p-8 shadow-xs">
+                    <AuthPanel
+                      embedded
+                      initialTab={
+                        route === 'register'
+                          ? 'register'
+                          : route === 'register-merchant'
+                            ? 'merchant'
+                            : 'login'
+                      }
+                      onSuccess={(u) => void handleAuthSuccess(u)}
+                      onGoToDashboard={(u) => navigate(getDashboardRouteForUser(u))}
+                      onTabChange={(tab) => {
+                        const target: AppRoute =
+                          tab === 'register'
+                            ? 'register'
+                            : tab === 'merchant'
+                              ? 'register-merchant'
+                              : 'login';
+                        navigate(target);
+                      }}
+                    />
+                  </div>
+                </div>
+              )
+            )}
+          </>
         )}
-
-        {route === 'search' && (
-          <UniversalSearchView
-            initialQuery={searchQuery}
-            onSelectBusiness={openBusinessDetail}
-            onOpenProductSheet={setSheetTarget}
-          />
-        )}
-
-        {route === 'pharmacies' && (
-          <DirectoryView type="PHARMACY" onSelectBusiness={(slug) => openBusinessDetail(slug)} />
-        )}
-
-        {route === 'restaurants' && (
-          <DirectoryView type="RESTAURANT" onSelectBusiness={(slug) => openBusinessDetail(slug)} />
-        )}
-
-        {route === 'business-detail' && selectedSlug && (
-          <BusinessDetailView
-            slug={selectedSlug}
-            prefillProductId={prefillProductId}
-            prefillQuery={prefillQuery}
-            onBack={() => navigate('search')}
-            onRequireAuth={() => openAuth('login')}
-            onEnquirySuccess={() => navigate('account')}
-            onOpenProductSheet={setSheetTarget}
-          />
-        )}
-
-        {route === 'account' && (
-          <CustomerAccountView
-            onOpenAuth={openAuth}
-            onSelectBusiness={(slug) => openBusinessDetail(slug)}
-          />
-        )}
-
-        {route === 'merchant' && <MerchantPortalView onOpenAuth={openAuth} />}
-
-        {route === 'admin' && <AdminOperationsView />}
-
-        {route === 'architecture' && <ArchitectureView />}
       </main>
 
       <Footer onNavigate={navigate} onOpenInfo={setInfoTopic} />
@@ -379,7 +625,7 @@ function AppShell() {
           setSelectedSlug(draft.businessSlug);
           setPrefillProductId(draft.pharmacyProductId ?? null);
           setPrefillQuery(draft.requestedQuery);
-          navigate('business-detail');
+          navigate('business-detail', { slug: draft.businessSlug });
         }}
       />
 
@@ -387,18 +633,8 @@ function AppShell() {
         isOpen={authModalOpen}
         initialTab={authModalTab}
         onClose={() => setAuthModalOpen(false)}
-        onSuccess={async (user) => {
-          const pendingId = useIntentStore.getState().pendingMeta?.intentId;
-          if (pendingId) {
-            await resumePendingIntent(pendingId);
-            return;
-          }
-          if (user.role === 'MERCHANT_OWNER' || user.role === 'MERCHANT_STAFF') {
-            navigate('merchant');
-          } else if (user.role === 'ADMIN') {
-            navigate('admin');
-          }
-        }}
+        onSuccess={(u) => void handleAuthSuccess(u)}
+        onGoToDashboard={(u) => navigate(getDashboardRouteForUser(u))}
       />
 
       <CartDrawer

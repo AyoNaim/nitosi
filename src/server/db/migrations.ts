@@ -794,6 +794,128 @@ const MIGRATIONS: Migration[] = [
         WHERE image_url LIKE '/src/assets/images/%';
     `,
   },
+  {
+    id: '006_exclusivity_verification_discovery',
+    disableForeignKeys: true,
+    sql: `
+      -- 1. Server-side session table for genuine logout invalidation & expiry checking
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('CUSTOMER', 'MERCHANT_OWNER', 'MERCHANT_STAFF', 'ADMIN')),
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active ON user_sessions(user_id, revoked_at, expires_at);
+
+      -- 2. Enforce 1-to-1 user-to-organisation exclusivity at the DB boundary
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_org_memberships_user_unique ON organisation_memberships(user_id);
+
+      -- 3. Expand businesses.verification_status to support PENDING & RESUBMISSION_REQUIRED without data loss
+      CREATE TABLE businesses_v6 (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('PHARMACY', 'RESTAURANT', 'LOCAL_BUSINESS')),
+        category_label TEXT NOT NULL,
+        tagline TEXT NOT NULL,
+        description TEXT NOT NULL,
+        verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED'
+          CHECK (verification_status IN (
+            'UNVERIFIED', 'PENDING', 'PENDING_REVIEW', 'VERIFIED', 'REJECTED', 'RESUBMISSION_REQUIRED', 'SUSPENDED'
+          )),
+        pcn_license_ref TEXT,
+        superintendent_pharmacist TEXT,
+        area TEXT NOT NULL,
+        address TEXT NOT NULL,
+        landmark TEXT NOT NULL DEFAULT '',
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        phone TEXT NOT NULL,
+        email TEXT NOT NULL,
+        hero_image_url TEXT NOT NULL,
+        is_featured INTEGER NOT NULL DEFAULT 0,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        hours_verified INTEGER NOT NULL DEFAULT 0,
+        average_response_minutes INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO businesses_v6 (
+        id, organisation_id, slug, name, type, category_label, tagline, description,
+        verification_status, pcn_license_ref, superintendent_pharmacist,
+        area, address, landmark, latitude, longitude, phone, email, hero_image_url,
+        is_featured, is_demo, hours_verified, average_response_minutes, created_at, updated_at
+      )
+      SELECT
+        id, organisation_id, slug, name, type, category_label, tagline, description,
+        verification_status, pcn_license_ref, superintendent_pharmacist,
+        area, address, landmark, latitude, longitude, phone, email, hero_image_url,
+        is_featured, is_demo, hours_verified, average_response_minutes, created_at, updated_at
+      FROM businesses;
+
+      DROP TABLE businesses;
+      ALTER TABLE businesses_v6 RENAME TO businesses;
+      CREATE INDEX IF NOT EXISTS idx_businesses_type_area ON businesses(type, area);
+      CREATE INDEX IF NOT EXISTS idx_businesses_org ON businesses(organisation_id);
+      CREATE INDEX IF NOT EXISTS idx_businesses_pub ON businesses(verification_status, is_demo);
+      CREATE INDEX IF NOT EXISTS idx_businesses_discovery_cursor ON businesses(verification_status, is_demo, created_at DESC, id DESC);
+
+      -- 4. Expand business_verifications with minimal verification submission fields & timestamps
+      CREATE TABLE business_verifications_v6 (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+        submitted_business_name TEXT NOT NULL DEFAULT '',
+        submitted_category TEXT NOT NULL DEFAULT '',
+        submitted_address TEXT NOT NULL DEFAULT '',
+        submitted_area TEXT NOT NULL DEFAULT '',
+        submitted_phone TEXT NOT NULL DEFAULT '',
+        submitted_license_ref TEXT NOT NULL DEFAULT '',
+        submitted_pharmacist_name TEXT NOT NULL DEFAULT '',
+        submitted_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        submitted_at TEXT,
+        reviewer_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        decision_status TEXT NOT NULL CHECK (decision_status IN (
+          'UNVERIFIED', 'PENDING', 'PENDING_REVIEW', 'VERIFIED', 'REJECTED', 'RESUBMISSION_REQUIRED', 'SUSPENDED'
+        )),
+        review_note TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT
+      );
+
+      INSERT INTO business_verifications_v6 (
+        id, business_id, submitted_business_name, submitted_category, submitted_address, submitted_area, submitted_phone,
+        submitted_license_ref, submitted_pharmacist_name, submitted_by, submitted_at,
+        reviewer_id, decision_status, review_note, reviewed_at
+      )
+      SELECT
+        bv.id, bv.business_id, COALESCE(b.name, ''), COALESCE(b.type, ''), COALESCE(b.address, ''), COALESCE(b.area, ''), COALESCE(b.phone, ''),
+        bv.submitted_license_ref, bv.submitted_pharmacist_name, NULL, bv.reviewed_at,
+        bv.reviewer_id, bv.decision_status, bv.review_note, bv.reviewed_at
+      FROM business_verifications bv
+      LEFT JOIN businesses b ON b.id = bv.business_id;
+
+      DROP TABLE business_verifications;
+      ALTER TABLE business_verifications_v6 RENAME TO business_verifications;
+      CREATE INDEX IF NOT EXISTS idx_business_verifications_biz ON business_verifications(business_id, reviewed_at DESC, submitted_at DESC);
+
+      -- 5. Private verification photographs (stored in private object/file storage, metadata only in DB)
+      CREATE TABLE IF NOT EXISTS business_verification_photos (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+        verification_id TEXT REFERENCES business_verifications(id) ON DELETE SET NULL,
+        original_filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+        storage_key TEXT NOT NULL UNIQUE,
+        uploaded_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_verification_photos_biz ON business_verification_photos(business_id, verification_id);
+    `,
+  },
 ];
 
 export function runMigrations(db: DatabaseSync): void {

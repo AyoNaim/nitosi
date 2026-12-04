@@ -24,14 +24,28 @@ import { OrderTrackingStepper, isOrderTerminalForPolling } from './OrderTracking
 interface CustomerAccountViewProps {
   onOpenAuth: (tab?: 'login' | 'register' | 'merchant') => void;
   onSelectBusiness: (slug: string) => void;
+  onNavigateDashboard?: () => void;
 }
 
-export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAccountViewProps) {
+export function CustomerAccountView({
+  onOpenAuth,
+  onSelectBusiness,
+  onNavigateDashboard,
+}: CustomerAccountViewProps) {
   const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
   const logout = useAuthStore((s) => s.logout);
   const pushToast = useToastStore((s) => s.pushToast);
   const queryClient = useQueryClient();
+
+  const handleLogout = async () => {
+    await logout();
+    queryClient.removeQueries({ queryKey: ['my-orders'] });
+    queryClient.removeQueries({ queryKey: ['my-enquiries'] });
+    queryClient.removeQueries({ queryKey: ['my-notifications'] });
+    queryClient.removeQueries({ queryKey: ['merchant-workspace'] });
+    queryClient.removeQueries({ queryKey: ['admin-overview'] });
+  };
 
   const [tab, setTab] = useState<'orders' | 'enquiries' | 'profile' | 'support'>('orders');
   const [retrySession, setRetrySession] = useState<{
@@ -68,9 +82,11 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
   const [ticketCategory, setTicketCategory] = useState<'ENQUIRY_ISSUE' | 'ORDER_DELIVERY' | 'GENERAL'>('ORDER_DELIVERY');
   const [ticketDescription, setTicketDescription] = useState('');
 
+  const isCustomer = user?.role === 'CUSTOMER';
+
   const { data: enquiriesData } = useQuery({
     queryKey: ['my-enquiries', user?.id],
-    enabled: Boolean(user),
+    enabled: Boolean(isCustomer),
     queryFn: () => apiFetch<{ enquiries: AvailabilityEnquiryRecord[] }>('/api/enquiries/mine'),
   });
 
@@ -80,7 +96,7 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
     isFetching: isFetchingOrders,
   } = useQuery({
     queryKey: ['my-orders', user?.id],
-    enabled: Boolean(user),
+    enabled: Boolean(isCustomer),
     queryFn: () => apiFetch<{ orders: OrderRecord[] }>('/api/orders/mine'),
     refetchInterval: (query) => {
       const list = query.state.data?.orders ?? [];
@@ -91,7 +107,7 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
 
   const { data: notificationsData } = useQuery({
     queryKey: ['my-notifications', user?.id],
-    enabled: Boolean(user),
+    enabled: Boolean(isCustomer),
     queryFn: () => apiFetch<{ notifications: NotificationRecord[] }>('/api/auth/notifications'),
     refetchInterval: () => {
       const list = ordersData?.orders ?? [];
@@ -275,6 +291,41 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
     );
   }
 
+  if (!isCustomer) {
+    return (
+      <div className="mx-auto max-w-[640px] px-5 py-16 sm:px-8">
+        <div className="border border-[#22221F]/20 bg-[#F5F2EA] p-6 sm:p-8 space-y-4">
+          <div className="text-xs font-medium text-[#B86B49]">Single-Account Policy</div>
+          <h1 className="font-editorial text-3xl text-[#22221F]">
+            You are signed in with {user.role === 'ADMIN' ? 'an Administrator account' : 'a Business account'}
+          </h1>
+          <p className="text-xs text-[#45443F] leading-relaxed">
+            Signed in as <strong className="text-[#22221F]">{user.email || user.fullName}</strong>. Customer
+            order accounts are separate from business accounts. Log out before creating or signing into an individual customer account.
+          </p>
+          <div className="flex flex-wrap gap-3 pt-2">
+            {onNavigateDashboard && (
+              <button
+                type="button"
+                onClick={onNavigateDashboard}
+                className="bg-[#22221F] px-5 py-2.5 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] cursor-pointer"
+              >
+                Go to My Dashboard
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="border border-[#22221F] px-5 py-2.5 text-xs font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] cursor-pointer"
+            >
+              Sign Out to Switch
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const enquiries = enquiriesData?.enquiries ?? [];
   const orders = ordersData?.orders ?? [];
   const notifications = notificationsData?.notifications ?? [];
@@ -293,7 +344,7 @@ export function CustomerAccountView({ onOpenAuth, onSelectBusiness }: CustomerAc
         </div>
         <button
           type="button"
-          onClick={logout}
+          onClick={() => void handleLogout()}
           className="inline-flex items-center gap-2 border border-[#22221F]/25 px-4 py-2 text-xs font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] self-start cursor-pointer"
         >
           <LogOut className="h-3.5 w-3.5" aria-hidden="true" />

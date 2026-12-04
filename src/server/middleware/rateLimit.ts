@@ -11,7 +11,8 @@ const buckets = new Map<string, Bucket>();
 export function rateLimit(options: { keyPrefix: string; windowMs: number; maxRequests: number }) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const key = `${options.keyPrefix}:${ip}`;
+    const actor = req.authUser?.id ? `user:${req.authUser.id}` : ip;
+    const key = `${options.keyPrefix}:${actor}`;
     const now = Date.now();
     const existing = buckets.get(key);
 

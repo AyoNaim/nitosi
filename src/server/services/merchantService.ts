@@ -4,17 +4,26 @@ import type {
   AvailabilityConfidence,
   BusinessHour,
   BusinessSummary,
+  BusinessVerificationRecord,
   MenuItemRecord,
   PharmacyProductItem,
+  VerificationPhotoRecord,
+  VerificationStatus,
 } from '../../shared/types';
 import { ForbiddenError, NotFoundError } from '../middleware/errorHandler';
 import { getBusinessBySlugOrId, mapPharmacyProductRow } from './searchService';
 import { rebuildSearchIndex } from '../db/seed';
+import { getMerchantVerificationWorkspace } from './verificationService';
 
 export function getMerchantBusiness(organisationId: string): {
   business: BusinessSummary;
   pharmacyProducts: PharmacyProductItem[];
   menuItems: MenuItemRecord[];
+  verification: {
+    verificationStatus: VerificationStatus;
+    latestVerification: BusinessVerificationRecord | null;
+    draftPhotos: VerificationPhotoRecord[];
+  };
   analytics: {
     totalEnquiries: number;
     confirmedEnquiries: number;
@@ -49,10 +58,13 @@ export function getMerchantBusiness(organisationId: string): {
     )
     .get(row.id) as { total: number; revenue: number };
 
+  const verification = getMerchantVerificationWorkspace(organisationId);
+
   return {
     business: details.business,
     pharmacyProducts: details.pharmacyProducts,
     menuItems: details.menuItems,
+    verification,
     analytics: {
       totalEnquiries: enqStats.total,
       confirmedEnquiries: enqStats.confirmed ?? 0,

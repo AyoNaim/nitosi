@@ -1,10 +1,12 @@
 import { getDb } from '../db/client';
+import { AppError } from '../middleware/errorHandler';
 import type {
   AvailabilityConfidence,
   BusinessHour,
   BusinessSummary,
   BusinessType,
   MenuItemRecord,
+  PaginatedBusinessesResponse,
   PharmacyProductItem,
   ProductListingStatus,
   ProductRegulatoryClassification,
@@ -13,38 +15,63 @@ import type {
 } from '../../shared/types';
 import { trackAnalyticsEvent } from './analyticsService';
 
-function computeIsOpenNow(hours: BusinessHour[], hoursVerified: boolean): boolean {
-  if (!hoursVerified || hours.length === 0) return false;
+export const DEFAULT_DISCOVERY_LIMIT = 5;
+export const MAX_DISCOVERY_LIMIT = 20;
+
+function getLagosNowParts(): { dayOfWeek: number; currentHHMM: string } {
   // Africa/Lagos (WAT = UTC+1)
   const lagosNow = new Date(Date.now() + 60 * 60 * 1000);
-  const day = lagosNow.getUTCDay();
+  const dayOfWeek = lagosNow.getUTCDay();
   const hh = String(lagosNow.getUTCHours()).padStart(2, '0');
   const mm = String(lagosNow.getUTCMinutes()).padStart(2, '0');
-  const currentHHMM = `${hh}:${mm}`;
-  const today = hours.find((h) => h.dayOfWeek === day);
+  return { dayOfWeek, currentHHMM: `${hh}:${mm}` };
+}
+
+function computeIsOpenNow(hours: BusinessHour[], hoursVerified: boolean): boolean {
+  if (!hoursVerified || hours.length === 0) return false;
+  const { dayOfWeek, currentHHMM } = getLagosNowParts();
+  const today = hours.find((h) => h.dayOfWeek === dayOfWeek);
   if (!today || today.isClosed) return false;
   return currentHHMM >= today.openTime && currentHHMM <= today.closeTime;
 }
 
-function loadHoursForBusiness(businessId: string): BusinessHour[] {
+function loadHoursForBusinessIds(businessIds: string[]): Map<string, BusinessHour[]> {
+  const result = new Map<string, BusinessHour[]>();
+  if (businessIds.length === 0) return result;
   const db = getDb();
+  const placeholders = businessIds.map(() => '?').join(',');
   const rows = db
     .prepare(
-      'SELECT day_of_week, open_time, close_time, is_closed FROM business_hours WHERE business_id = ? ORDER BY day_of_week ASC',
+      `SELECT business_id, day_of_week, open_time, close_time, is_closed
+       FROM business_hours
+       WHERE business_id IN (${placeholders})
+       ORDER BY day_of_week ASC`,
     )
-    .all(businessId) as { day_of_week: number; open_time: string; close_time: string; is_closed: number }[];
-  return rows.map((r) => ({
-    dayOfWeek: r.day_of_week,
-    openTime: r.open_time,
-    closeTime: r.close_time,
-    isClosed: r.is_closed === 1,
-  }));
+    .all(...businessIds) as {
+    business_id: string;
+    day_of_week: number;
+    open_time: string;
+    close_time: string;
+    is_closed: number;
+  }[];
+
+  for (const r of rows) {
+    const list = result.get(r.business_id) || [];
+    list.push({
+      dayOfWeek: r.day_of_week,
+      openTime: r.open_time,
+      closeTime: r.close_time,
+      isClosed: r.is_closed === 1,
+    });
+    result.set(r.business_id, list);
+  }
+  return result;
 }
 
-function mapBusinessRow(row: Record<string, unknown>): BusinessSummary {
+function mapBusinessRow(row: Record<string, unknown>, hoursMap: Map<string, BusinessHour[]>): BusinessSummary {
   const id = String(row.id);
   const hoursVerified = Number(row.hours_verified) === 1;
-  const hours = loadHoursForBusiness(id);
+  const hours = hoursMap.get(id) || [];
   return {
     id,
     organisationId: String(row.organisation_id),
@@ -71,6 +98,7 @@ function mapBusinessRow(row: Record<string, unknown>): BusinessSummary {
     isOpenNow: computeIsOpenNow(hours, hoursVerified),
     hours,
     averageResponseMinutes: row.average_response_minutes !== null ? Number(row.average_response_minutes) : null,
+    createdAt: String(row.created_at),
   };
 }
 
@@ -125,6 +153,127 @@ export function isPharmacyCheckoutEnabled(): boolean {
   return row?.value === 'true';
 }
 
+interface DiscoveryCursor {
+  d: number; // is_demo (0 or 1)
+  c: string; // created_at ISO string
+  i: string; // business id tie-breaker
+}
+
+function encodeCursor(cursor: DiscoveryCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+function decodeCursor(raw: string): DiscoveryCursor {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<DiscoveryCursor>;
+    if (
+      (parsed.d !== 0 && parsed.d !== 1) ||
+      typeof parsed.c !== 'string' ||
+      !parsed.c ||
+      typeof parsed.i !== 'string' ||
+      !parsed.i
+    ) {
+      throw new Error('Malformed cursor fields');
+    }
+    return { d: parsed.d, c: parsed.c, i: parsed.i };
+  } catch {
+    throw new AppError(400, 'INVALID_CURSOR', 'Invalid pagination cursor.');
+  }
+}
+
+/**
+ * Public discovery query with SQL-level cursor pagination (default & initial limit = 5).
+ * Deterministic keyset order: (is_demo ASC, created_at DESC, id DESC) so real verified businesses
+ * appear first, newly verified businesses rank reliably, and pages never duplicate or skip rows.
+ */
+export function listBusinessesPaginated(filters?: {
+  type?: BusinessType;
+  area?: string;
+  verifiedOnly?: boolean;
+  openNowOnly?: boolean;
+  limit?: number;
+  cursor?: string | null;
+}): PaginatedBusinessesResponse {
+  const db = getDb();
+  const rawLimit = typeof filters?.limit === 'number' && Number.isFinite(filters.limit)
+    ? Math.trunc(filters.limit)
+    : DEFAULT_DISCOVERY_LIMIT;
+  const limit = Math.min(MAX_DISCOVERY_LIMIT, Math.max(1, rawLimit));
+
+  const clauses: string[] = ["b.verification_status = 'VERIFIED'"];
+  const params: (string | number)[] = [];
+
+  if (!isDemoDiscoveryVisible()) {
+    clauses.push('b.is_demo = 0');
+  }
+  if (filters?.type) {
+    clauses.push('b.type = ?');
+    params.push(filters.type);
+  }
+  if (filters?.area && filters.area !== 'All Osogbo') {
+    clauses.push('b.area = ?');
+    params.push(filters.area);
+  }
+  if (filters?.openNowOnly) {
+    const { dayOfWeek, currentHHMM } = getLagosNowParts();
+    clauses.push(
+      `b.hours_verified = 1 AND EXISTS (
+        SELECT 1 FROM business_hours bh
+        WHERE bh.business_id = b.id
+          AND bh.day_of_week = ?
+          AND bh.is_closed = 0
+          AND bh.open_time <= ?
+          AND bh.close_time >= ?
+      )`,
+    );
+    params.push(dayOfWeek, currentHHMM, currentHHMM);
+  }
+
+  if (filters?.cursor) {
+    const cur = decodeCursor(filters.cursor);
+    // Keyset condition matching ORDER BY b.is_demo ASC, b.created_at DESC, b.id DESC
+    clauses.push(
+      `(b.is_demo > ? OR (b.is_demo = ? AND (b.created_at < ? OR (b.created_at = ? AND b.id < ?))))`,
+    );
+    params.push(cur.d, cur.d, cur.c, cur.c, cur.i);
+  }
+
+  const whereSql = `WHERE ${clauses.join(' AND ')}`;
+  const rows = db
+    .prepare(
+      `SELECT b.id, b.organisation_id, b.slug, b.name, b.type, b.category_label, b.tagline, b.description,
+              b.verification_status, b.pcn_license_ref, b.superintendent_pharmacist,
+              b.area, b.address, b.landmark, b.latitude, b.longitude, b.phone, b.email, b.hero_image_url,
+              b.is_featured, b.is_demo, b.hours_verified, b.average_response_minutes, b.created_at
+       FROM businesses b
+       ${whereSql}
+       ORDER BY b.is_demo ASC, b.created_at DESC, b.id DESC
+       LIMIT ?`,
+    )
+    .all(...params, limit + 1) as Record<string, unknown>[];
+
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const hoursMap = loadHoursForBusinessIds(pageRows.map((r) => String(r.id)));
+  const businesses = pageRows.map((r) => mapBusinessRow(r, hoursMap));
+
+  const lastRow = pageRows[pageRows.length - 1];
+  const nextCursor =
+    hasMore && lastRow
+      ? encodeCursor({
+          d: Number(lastRow.is_demo ?? 0) === 1 ? 1 : 0,
+          c: String(lastRow.created_at),
+          i: String(lastRow.id),
+        })
+      : null;
+
+  return {
+    businesses,
+    nextCursor,
+    hasMore,
+  };
+}
+
 export function listBusinesses(filters?: {
   type?: BusinessType;
   area?: string;
@@ -164,16 +313,13 @@ export function listBusinesses(filters?: {
       `SELECT * FROM businesses ${whereSql}
        ORDER BY is_demo ASC,
                 CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END,
-                hours_verified DESC,
-                name ASC`,
+                created_at DESC,
+                id DESC`,
     )
     .all(...params) as Record<string, unknown>[];
 
-  const mapped = rows.map(mapBusinessRow).sort((a, b) => {
-    if (a.isDemo !== b.isDemo) return a.isDemo ? 1 : -1;
-    if (a.isOpenNow !== b.isOpenNow) return a.isOpenNow ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
+  const hoursMap = loadHoursForBusinessIds(rows.map((r) => String(r.id)));
+  const mapped = rows.map((r) => mapBusinessRow(r, hoursMap));
 
   if (filters?.openNowOnly) {
     return mapped.filter((b) => b.hoursVerified && b.isOpenNow);
@@ -204,7 +350,8 @@ export function getBusinessBySlugOrId(
     .get(slugOrId, slugOrId) as Record<string, unknown> | undefined;
 
   if (!row) return null;
-  const business = mapBusinessRow(row);
+  const hoursMap = loadHoursForBusinessIds([String(row.id)]);
+  const business = mapBusinessRow(row, hoursMap);
 
   const productRows = db
     .prepare('SELECT * FROM pharmacy_products WHERE business_id = ? ORDER BY availability_confidence ASC, name ASC')

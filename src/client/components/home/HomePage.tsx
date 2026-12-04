@@ -1,11 +1,15 @@
-import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMemo, useState } from 'react';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { motion } from 'motion/react';
 import { ArrowRight, Search, MapPin, ShieldCheck, ShoppingBag } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import { formatNairaFromKobo, describeRegulatoryClassification } from '../../lib/format';
 import { OSOGBO_AREAS } from '../../../shared/validation';
-import type { BusinessSummary, UniversalSearchResults } from '../../../shared/types';
+import type {
+  BusinessSummary,
+  PaginatedBusinessesResponse,
+  UniversalSearchResults,
+} from '../../../shared/types';
 import { useLocationStore } from '../../stores/locationStore';
 import { ProgressiveImage } from '../ui/ProgressiveImage';
 import { VerificationLabel } from '../ui/StatusLabel';
@@ -32,12 +36,25 @@ export function HomePage({
   const activeArea = useLocationStore((s) => s.activeArea);
   const setActiveArea = useLocationStore((s) => s.setActiveArea);
 
-  const { data } = useQuery({
-    queryKey: ['public-businesses', activeArea],
-    queryFn: () =>
-      apiFetch<{ businesses: BusinessSummary[] }>(
-        `/api/businesses?area=${encodeURIComponent(activeArea)}`,
-      ),
+  const {
+    data,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+  } = useInfiniteQuery({
+    queryKey: ['businesses-discovery', 'home', activeArea],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) => {
+      const qs = new URLSearchParams({
+        area: activeArea,
+        limit: '5',
+      });
+      if (pageParam) {
+        qs.set('cursor', pageParam);
+      }
+      return apiFetch<PaginatedBusinessesResponse>(`/api/businesses?${qs.toString()}`);
+    },
+    getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
   });
 
   const { data: featuredSearch } = useQuery({
@@ -48,7 +65,20 @@ export function HomePage({
       ),
   });
 
-  const businesses = data?.businesses ?? [];
+  const businesses = useMemo(() => {
+    const seen = new Set<string>();
+    const list: BusinessSummary[] = [];
+    for (const page of data?.pages ?? []) {
+      for (const b of page.businesses) {
+        if (!seen.has(b.id)) {
+          seen.add(b.id);
+          list.push(b);
+        }
+      }
+    }
+    return list;
+  }, [data?.pages]);
+
   const pharmacies = businesses.filter((b) => b.type === 'PHARMACY');
   const restaurantsAndLocal = businesses.filter((b) => b.type !== 'PHARMACY');
   const pharmacyCheckoutEnabled = featuredSearch?.pharmacyCheckoutEnabled ?? true;
@@ -439,7 +469,7 @@ export function HomePage({
         </div>
       </motion.section>
 
-      {/* Section 4: Curated Local Restaurants & Makers */}
+      {/* Section 4: Curated Local Restaurants, Shops & Verified Directory */}
       <motion.section
         initial={{ opacity: 0, y: 16 }}
         whileInView={{ opacity: 1, y: 0 }}
@@ -449,53 +479,80 @@ export function HomePage({
       >
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#22221F]/12 pb-6">
           <div>
-            <div className="text-xs font-medium text-[#B86B49]">Neighbourhood Kitchens &amp; Makers</div>
+            <div className="text-xs font-medium text-[#B86B49]">Verified Around Osogbo</div>
             <h2 className="mt-2 font-editorial text-4xl text-[#22221F]">
-              Freshly prepared around Osogbo.
+              Kitchens, pharmacies &amp; local businesses.
             </h2>
           </div>
           <button
             type="button"
-            onClick={() => onNavigate('restaurants')}
+            onClick={() => onNavigate('businesses')}
             className="inline-flex items-center gap-2 text-xs font-semibold text-[#22221F] hover:text-[#B86B49] whitespace-nowrap cursor-pointer"
           >
-            <span>See all kitchens</span>
+            <span>Browse full directory</span>
             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="mt-8 grid grid-cols-1 gap-8 md:grid-cols-3">
-          {restaurantsAndLocal.slice(0, 3).map((biz) => (
-            <article key={biz.id} className="flex flex-col border border-[#22221F]/12 bg-[#F5F2EA]">
-              <ProgressiveImage src={biz.heroImageUrl} alt={biz.name} aspectClass="aspect-[4/3]" />
-              <div className="flex flex-1 flex-col justify-between p-5 space-y-4">
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2 text-xs text-[#45443F]">
-                    <span>{biz.categoryLabel}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{biz.area}</span>
-                  </div>
-                  <h3 className="font-editorial text-2xl text-[#22221F]">{biz.name}</h3>
-                  <p className="text-xs leading-relaxed text-[#45443F]">{biz.tagline}</p>
-                </div>
+        {businesses.length === 0 ? (
+          <div className="mt-8 border border-[#22221F]/15 bg-[#F5F2EA] p-8 text-center text-sm text-[#45443F]">
+            No verified businesses found in {activeArea} yet.
+          </div>
+        ) : (
+          <div className="mt-8 space-y-8">
+            <div className="grid grid-cols-1 gap-8 md:grid-cols-3">
+              {(restaurantsAndLocal.length > 0 ? businesses : businesses).map((biz) => (
+                <article key={biz.id} className="flex flex-col border border-[#22221F]/12 bg-[#F5F2EA]">
+                  <ProgressiveImage src={biz.heroImageUrl} alt={biz.name} aspectClass="aspect-[4/3]" />
+                  <div className="flex flex-1 flex-col justify-between p-5 space-y-4">
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-2 text-xs text-[#45443F]">
+                        <span>{biz.categoryLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{biz.area}</span>
+                      </div>
+                      <h3 className="font-editorial text-2xl text-[#22221F]">{biz.name}</h3>
+                      <p className="text-xs leading-relaxed text-[#45443F]">{biz.tagline}</p>
+                    </div>
 
-                <div className="pt-3 border-t border-[#22221F]/10 flex items-center justify-between">
-                  <span className="text-xs font-medium text-[#2C4A2B]">
-                    {biz.verificationStatus === 'VERIFIED' ? 'Verified merchant' : 'In review'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onSelectBusiness(biz.slug)}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#22221F] hover:text-[#B86B49] cursor-pointer"
-                  >
-                    <span>{biz.type === 'RESTAURANT' ? 'Open Menu' : 'View Profile'}</span>
-                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </div>
+                    <div className="pt-3 border-t border-[#22221F]/10 flex items-center justify-between">
+                      <span className="text-xs font-medium text-[#2C4A2B]">
+                        {biz.verificationStatus === 'VERIFIED' ? 'Verified merchant' : 'In review'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectBusiness(biz.slug)}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#22221F] hover:text-[#B86B49] cursor-pointer"
+                      >
+                        <span>
+                          {biz.type === 'RESTAURANT'
+                            ? 'Open Menu'
+                            : biz.type === 'PHARMACY'
+                              ? 'Open Pharmacy'
+                              : 'View Profile'}
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+
+            {hasNextPage && (
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  disabled={isFetchingNextPage}
+                  onClick={() => void fetchNextPage()}
+                  className="min-h-[44px] border border-[#22221F] px-6 py-2.5 text-xs font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {isFetchingNextPage ? 'Loading more...' : 'Load more verified businesses'}
+                </button>
               </div>
-            </article>
-          ))}
-        </div>
+            )}
+          </div>
+        )}
       </motion.section>
 
       {/* Section 5: Obsidian Contrast Band — Partner Onboarding */}

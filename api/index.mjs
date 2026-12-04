@@ -841,6 +841,128 @@ var MIGRATIONS = [
       UPDATE menu_items SET image_url = REPLACE(image_url, '/src/assets/images/', '/images/')
         WHERE image_url LIKE '/src/assets/images/%';
     `
+  },
+  {
+    id: "006_exclusivity_verification_discovery",
+    disableForeignKeys: true,
+    sql: `
+      -- 1. Server-side session table for genuine logout invalidation & expiry checking
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('CUSTOMER', 'MERCHANT_OWNER', 'MERCHANT_STAFF', 'ADMIN')),
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active ON user_sessions(user_id, revoked_at, expires_at);
+
+      -- 2. Enforce 1-to-1 user-to-organisation exclusivity at the DB boundary
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_org_memberships_user_unique ON organisation_memberships(user_id);
+
+      -- 3. Expand businesses.verification_status to support PENDING & RESUBMISSION_REQUIRED without data loss
+      CREATE TABLE businesses_v6 (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('PHARMACY', 'RESTAURANT', 'LOCAL_BUSINESS')),
+        category_label TEXT NOT NULL,
+        tagline TEXT NOT NULL,
+        description TEXT NOT NULL,
+        verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED'
+          CHECK (verification_status IN (
+            'UNVERIFIED', 'PENDING', 'PENDING_REVIEW', 'VERIFIED', 'REJECTED', 'RESUBMISSION_REQUIRED', 'SUSPENDED'
+          )),
+        pcn_license_ref TEXT,
+        superintendent_pharmacist TEXT,
+        area TEXT NOT NULL,
+        address TEXT NOT NULL,
+        landmark TEXT NOT NULL DEFAULT '',
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        phone TEXT NOT NULL,
+        email TEXT NOT NULL,
+        hero_image_url TEXT NOT NULL,
+        is_featured INTEGER NOT NULL DEFAULT 0,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        hours_verified INTEGER NOT NULL DEFAULT 0,
+        average_response_minutes INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO businesses_v6 (
+        id, organisation_id, slug, name, type, category_label, tagline, description,
+        verification_status, pcn_license_ref, superintendent_pharmacist,
+        area, address, landmark, latitude, longitude, phone, email, hero_image_url,
+        is_featured, is_demo, hours_verified, average_response_minutes, created_at, updated_at
+      )
+      SELECT
+        id, organisation_id, slug, name, type, category_label, tagline, description,
+        verification_status, pcn_license_ref, superintendent_pharmacist,
+        area, address, landmark, latitude, longitude, phone, email, hero_image_url,
+        is_featured, is_demo, hours_verified, average_response_minutes, created_at, updated_at
+      FROM businesses;
+
+      DROP TABLE businesses;
+      ALTER TABLE businesses_v6 RENAME TO businesses;
+      CREATE INDEX IF NOT EXISTS idx_businesses_type_area ON businesses(type, area);
+      CREATE INDEX IF NOT EXISTS idx_businesses_org ON businesses(organisation_id);
+      CREATE INDEX IF NOT EXISTS idx_businesses_pub ON businesses(verification_status, is_demo);
+      CREATE INDEX IF NOT EXISTS idx_businesses_discovery_cursor ON businesses(verification_status, is_demo, created_at DESC, id DESC);
+
+      -- 4. Expand business_verifications with minimal verification submission fields & timestamps
+      CREATE TABLE business_verifications_v6 (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+        submitted_business_name TEXT NOT NULL DEFAULT '',
+        submitted_category TEXT NOT NULL DEFAULT '',
+        submitted_address TEXT NOT NULL DEFAULT '',
+        submitted_area TEXT NOT NULL DEFAULT '',
+        submitted_phone TEXT NOT NULL DEFAULT '',
+        submitted_license_ref TEXT NOT NULL DEFAULT '',
+        submitted_pharmacist_name TEXT NOT NULL DEFAULT '',
+        submitted_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        submitted_at TEXT,
+        reviewer_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        decision_status TEXT NOT NULL CHECK (decision_status IN (
+          'UNVERIFIED', 'PENDING', 'PENDING_REVIEW', 'VERIFIED', 'REJECTED', 'RESUBMISSION_REQUIRED', 'SUSPENDED'
+        )),
+        review_note TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT
+      );
+
+      INSERT INTO business_verifications_v6 (
+        id, business_id, submitted_business_name, submitted_category, submitted_address, submitted_area, submitted_phone,
+        submitted_license_ref, submitted_pharmacist_name, submitted_by, submitted_at,
+        reviewer_id, decision_status, review_note, reviewed_at
+      )
+      SELECT
+        bv.id, bv.business_id, COALESCE(b.name, ''), COALESCE(b.type, ''), COALESCE(b.address, ''), COALESCE(b.area, ''), COALESCE(b.phone, ''),
+        bv.submitted_license_ref, bv.submitted_pharmacist_name, NULL, bv.reviewed_at,
+        bv.reviewer_id, bv.decision_status, bv.review_note, bv.reviewed_at
+      FROM business_verifications bv
+      LEFT JOIN businesses b ON b.id = bv.business_id;
+
+      DROP TABLE business_verifications;
+      ALTER TABLE business_verifications_v6 RENAME TO business_verifications;
+      CREATE INDEX IF NOT EXISTS idx_business_verifications_biz ON business_verifications(business_id, reviewed_at DESC, submitted_at DESC);
+
+      -- 5. Private verification photographs (stored in private object/file storage, metadata only in DB)
+      CREATE TABLE IF NOT EXISTS business_verification_photos (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+        verification_id TEXT REFERENCES business_verifications(id) ON DELETE SET NULL,
+        original_filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+        storage_key TEXT NOT NULL UNIQUE,
+        uploaded_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_verification_photos_biz ON business_verification_photos(business_id, verification_id);
+    `
   }
 ];
 function runMigrations(db) {
@@ -955,6 +1077,8 @@ function errorHandler(err, req, res, _next) {
 
 // src/server/middleware/auth.ts
 var FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString("hex");
+var SESSION_COOKIE_NAME = "nitosi_session";
+var SESSION_TTL_MS = 1e3 * 60 * 60 * 24 * 7;
 function getSessionSecret() {
   return process.env.SESSION_SECRET?.trim() || FALLBACK_SESSION_SECRET;
 }
@@ -978,17 +1102,26 @@ function verifyPassword(password, storedHash) {
   }
 }
 function signAuthToken(userId, role) {
+  const sid = crypto.randomUUID();
+  const expMs = Date.now() + SESSION_TTL_MS;
+  const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+  const expiresAt = new Date(expMs).toISOString();
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO user_sessions (id, user_id, role, expires_at, revoked_at, created_at)
+     VALUES (?, ?, ?, ?, NULL, ?)`
+  ).run(sid, userId, role, expiresAt, createdAt);
   const payload = {
     sub: userId,
     role,
-    exp: Date.now() + 1e3 * 60 * 60 * 24 * 7
-    // 7 days
+    sid,
+    exp: expMs
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = crypto.createHmac("sha256", getSessionSecret()).update(payloadB64).digest("base64url");
   return `${payloadB64}.${sig}`;
 }
-function verifyAuthToken(token) {
+function verifyAuthTokenSignature(token) {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [payloadB64, sig] = parts;
@@ -1001,13 +1134,120 @@ function verifyAuthToken(token) {
       return null;
     }
     const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-    if (!decoded.sub || !decoded.role || !decoded.exp || decoded.exp < Date.now()) {
+    if (!decoded.sub || !decoded.role || !decoded.sid || !decoded.exp || decoded.exp <= Date.now()) {
       return null;
     }
     return decoded;
   } catch {
     return null;
   }
+}
+function verifyAuthToken(token) {
+  const decoded = verifyAuthTokenSignature(token);
+  if (!decoded) return null;
+  const db = getDb();
+  const sessionRow = db.prepare(
+    `SELECT id, user_id, revoked_at, expires_at
+       FROM user_sessions
+       WHERE id = ? AND user_id = ?
+       LIMIT 1`
+  ).get(decoded.sid, decoded.sub);
+  if (!sessionRow || sessionRow.revoked_at !== null) {
+    return null;
+  }
+  if (new Date(sessionRow.expires_at).getTime() <= Date.now()) {
+    return null;
+  }
+  return decoded;
+}
+function revokeAuthSession(sessionId) {
+  if (!sessionId) return;
+  const db = getDb();
+  db.prepare("UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?").run(
+    (/* @__PURE__ */ new Date()).toISOString(),
+    sessionId
+  );
+}
+function revokeAllUserSessions(userId) {
+  const db = getDb();
+  db.prepare("UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?").run(
+    (/* @__PURE__ */ new Date()).toISOString(),
+    userId
+  );
+}
+function parseCookies(cookieHeader) {
+  const result = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+function isHttpsRequest(req) {
+  const proto = typeof req.headers["x-forwarded-proto"] === "string" ? req.headers["x-forwarded-proto"].split(",")[0]?.trim().toLowerCase() : "";
+  return req.secure || proto === "https";
+}
+function setSessionCookie(req, res, token) {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1e3);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${maxAgeSec}`
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push("SameSite=None", "Secure", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.append("Set-Cookie", parts.join("; "));
+}
+function clearSessionCookie(req, res) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=0"
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push("SameSite=None", "Secure", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.append("Set-Cookie", parts.join("; "));
+}
+function isSafeCookieMutationRequest(req) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    return true;
+  }
+  const xRequestedWith = req.headers["x-requested-with"];
+  const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : null;
+  const hostHeader = (typeof req.headers["x-forwarded-host"] === "string" ? req.headers["x-forwarded-host"].split(",")[0]?.trim() : null) || req.get("host") || "";
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host;
+      if (hostHeader && originHost.toLowerCase() !== hostHeader.toLowerCase()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (xRequestedWith === "fetch" || xRequestedWith === "XMLHttpRequest") {
+    return true;
+  }
+  return Boolean(originHeader && hostHeader);
 }
 function loadAuthUserById(userId) {
   const db = getDb();
@@ -1040,20 +1280,53 @@ function loadAuthUserById(userId) {
 }
 function attachOptionalAuth(req, _res, next) {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith("Bearer ")) {
+  let token = null;
+  let viaCookie = false;
+  if (header && header.startsWith("Bearer ")) {
+    token = header.slice("Bearer ".length).trim();
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+      viaCookie = true;
+    }
+  }
+  if (!token) {
     req.authUser = null;
+    req.authSessionId = null;
     next();
     return;
   }
-  const token = header.slice("Bearer ".length).trim();
+  if (viaCookie && !isSafeCookieMutationRequest(req)) {
+    req.authUser = null;
+    req.authSessionId = null;
+    next();
+    return;
+  }
   const payload = verifyAuthToken(token);
   if (!payload) {
     req.authUser = null;
+    req.authSessionId = null;
     next();
     return;
   }
-  req.authUser = loadAuthUserById(payload.sub);
+  const user = loadAuthUserById(payload.sub);
+  if (!user) {
+    req.authUser = null;
+    req.authSessionId = null;
+    next();
+    return;
+  }
+  req.authUser = user;
+  req.authSessionId = payload.sid;
   next();
+}
+function rejectIfAuthenticated(req, actionLabel = "switch accounts") {
+  if (!req.authUser) return;
+  const roleLabel = req.authUser.role === "ADMIN" ? "an administrator" : req.authUser.role === "MERCHANT_OWNER" || req.authUser.role === "MERCHANT_STAFF" ? "a business account" : "an individual customer";
+  throw new ConflictError(
+    `You are currently signed in as ${roleLabel} (${req.authUser.email || req.authUser.fullName}). Log out before trying to ${actionLabel}.`
+  );
 }
 function requireAuth(req, _res, next) {
   if (!req.authUser) {
@@ -1902,11 +2175,472 @@ function ensureUpgradeDemoRecords(db) {
 }
 
 // src/server/app.ts
-import express2 from "express";
+import express3 from "express";
+import path4 from "node:path";
+
+// src/server/services/verificationService.ts
+import crypto5 from "node:crypto";
+import path3 from "node:path";
+
+// src/server/services/storageService.ts
+import crypto3 from "node:crypto";
+import fs2 from "node:fs";
+import os2 from "node:os";
 import path2 from "node:path";
+var MAX_VERIFICATION_IMAGE_BYTES = 5 * 1024 * 1024;
+var ALLOWED_MIME_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "image/webp"]);
+var EXT_BY_MIME = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp"
+};
+function getVerificationStorageDir() {
+  const envDir = process.env.NITOSI_UPLOAD_DIR?.trim();
+  const baseDir = envDir ? path2.resolve(envDir) : process.env.VERCEL || process.env.VERCEL_ENV ? path2.join(os2.tmpdir(), "nitosi-verification-uploads") : path2.resolve(process.cwd(), ".data", "verification-uploads");
+  if (!fs2.existsSync(baseDir)) {
+    fs2.mkdirSync(baseDir, { recursive: true });
+  }
+  return baseDir;
+}
+function detectImageMimeFromMagicBytes(buf) {
+  if (buf.length < 12) return null;
+  if (buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+    return "image/jpeg";
+  }
+  if (buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71 && buf[4] === 13 && buf[5] === 10 && buf[6] === 26 && buf[7] === 10) {
+    return "image/png";
+  }
+  if (buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  return null;
+}
+function resolveContainedStoragePath(storageKey) {
+  const safeKey = path2.basename(storageKey);
+  if (!safeKey || safeKey !== storageKey || !/^[a-zA-Z0-9._-]+$/.test(safeKey)) {
+    throw new AppError(400, "INVALID_STORAGE_KEY", "Invalid verification image key.");
+  }
+  const baseDir = getVerificationStorageDir();
+  const resolved = path2.resolve(baseDir, safeKey);
+  if (!resolved.startsWith(baseDir + path2.sep)) {
+    throw new AppError(400, "INVALID_STORAGE_PATH", "Invalid verification image path.");
+  }
+  return resolved;
+}
+function saveVerificationImage(params) {
+  if (!Buffer.isBuffer(params.buffer) || params.buffer.length === 0) {
+    throw new AppError(400, "EMPTY_FILE", "Uploaded photograph file is empty.");
+  }
+  if (params.buffer.length > MAX_VERIFICATION_IMAGE_BYTES) {
+    throw new AppError(
+      413,
+      "FILE_TOO_LARGE",
+      "Photograph exceeds the 5 MB maximum upload limit. Please compress or choose a smaller image."
+    );
+  }
+  const detectedMime = detectImageMimeFromMagicBytes(params.buffer);
+  if (!detectedMime) {
+    throw new AppError(
+      400,
+      "UNSUPPORTED_IMAGE_FORMAT",
+      "Unsupported file format. Please upload a valid JPEG, PNG, or WebP photograph."
+    );
+  }
+  const normalizedDeclared = params.declaredMimeType?.split(";")[0]?.trim().toLowerCase();
+  if (normalizedDeclared && normalizedDeclared !== "application/octet-stream" && (!ALLOWED_MIME_TYPES.has(normalizedDeclared) || normalizedDeclared !== detectedMime)) {
+    throw new AppError(
+      400,
+      "MIME_MISMATCH",
+      "Image content does not match declared file format. Upload a genuine JPEG, PNG, or WebP photo."
+    );
+  }
+  const ext = EXT_BY_MIME[detectedMime];
+  const storageKey = `${crypto3.randomUUID()}.${ext}`;
+  const fullPath = resolveContainedStoragePath(storageKey);
+  fs2.writeFileSync(fullPath, params.buffer);
+  return {
+    storageKey,
+    mimeType: detectedMime,
+    sizeBytes: params.buffer.length
+  };
+}
+function readVerificationImage(storageKey) {
+  try {
+    const fullPath = resolveContainedStoragePath(storageKey);
+    if (!fs2.existsSync(fullPath)) return null;
+    return fs2.readFileSync(fullPath);
+  } catch {
+    return null;
+  }
+}
+function deleteVerificationImage(storageKey) {
+  try {
+    const fullPath = resolveContainedStoragePath(storageKey);
+    if (fs2.existsSync(fullPath)) {
+      fs2.unlinkSync(fullPath);
+    }
+  } catch {
+  }
+}
+
+// src/server/services/jobScheduler.ts
+import crypto4 from "node:crypto";
+function createNotificationSafe(params) {
+  try {
+    const db = getDb();
+    db.prepare(
+      "INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
+    ).run(crypto4.randomUUID(), params.userId, params.title, params.message, params.category, (/* @__PURE__ */ new Date()).toISOString());
+  } catch (err) {
+    logObservedError("notification_dispatch", err);
+  }
+}
+function expireOverdueEnquiries() {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  return withTransaction((db) => {
+    const overdue = db.prepare(
+      `SELECT e.id, e.reference_code, e.customer_id, b.name as business_name
+         FROM availability_enquiries e
+         JOIN businesses b ON b.id = e.business_id
+         WHERE e.status IN ('PENDING', 'RESPONDED') AND e.expires_at <= ?`
+    ).all(nowIso);
+    if (overdue.length === 0) return 0;
+    const updateStmt = db.prepare(
+      "UPDATE availability_enquiries SET status = 'EXPIRED', updated_at = ? WHERE id = ?"
+    );
+    for (const row of overdue) {
+      updateStmt.run(nowIso, row.id);
+      createNotificationSafe({
+        userId: row.customer_id,
+        title: `Enquiry ${row.reference_code} expired`,
+        message: `${row.business_name} did not confirm within the response window. You may submit a fresh enquiry to another verified pharmacy.`,
+        category: "ENQUIRY"
+      });
+    }
+    return overdue.length;
+  });
+}
+function runPendingBackgroundJobs() {
+  const expiredCount = expireOverdueEnquiries();
+  const db = getDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const jobs = db.prepare(
+    `SELECT id, job_type, payload_json, attempts
+       FROM background_jobs
+       WHERE status = 'PENDING' AND run_at <= ?
+       ORDER BY run_at ASC
+       LIMIT 25`
+  ).all(nowIso);
+  let processed = 0;
+  for (const job of jobs) {
+    try {
+      db.prepare("UPDATE background_jobs SET status = 'RUNNING', attempts = attempts + 1, updated_at = ? WHERE id = ?").run(
+        nowIso,
+        job.id
+      );
+      const payload = JSON.parse(job.payload_json);
+      if (job.job_type === "DISPATCH_NOTIFICATION" && typeof payload.userId === "string") {
+        createNotificationSafe({
+          userId: payload.userId,
+          title: String(payload.title || "N\xEDt\xF2s\xED Update"),
+          message: String(payload.message || ""),
+          category: payload.category || "SYSTEM"
+        });
+      }
+      db.prepare("UPDATE background_jobs SET status = 'COMPLETED', updated_at = ? WHERE id = ?").run(nowIso, job.id);
+      processed += 1;
+    } catch (err) {
+      const nextStatus = job.attempts + 1 >= 3 ? "FAILED" : "PENDING";
+      db.prepare("UPDATE background_jobs SET status = ?, last_error = ?, updated_at = ? WHERE id = ?").run(
+        nextStatus,
+        err instanceof Error ? err.message : String(err),
+        nowIso,
+        job.id
+      );
+      logObservedError(`background_job:${job.job_type}`, err);
+    }
+  }
+  return { processed, expiredCount };
+}
+
+// src/server/services/verificationService.ts
+var CATEGORY_MAP = {
+  PHARMACY: { businessType: "PHARMACY", categoryLabel: "Community Pharmacy" },
+  RESTAURANT: { businessType: "RESTAURANT", categoryLabel: "Independent Kitchen" },
+  RETAIL: { businessType: "LOCAL_BUSINESS", categoryLabel: "Retail Store" },
+  OTHER_LOCAL_BUSINESS: { businessType: "LOCAL_BUSINESS", categoryLabel: "Other Local Business" }
+};
+function sanitizeFilename(raw) {
+  const base = path3.basename(raw || "premises.jpg").replace(/[^\w.-]+/g, "_");
+  return base.slice(0, 120) || "premises.jpg";
+}
+function mapPhotoRow(r) {
+  return {
+    id: String(r.id),
+    businessId: String(r.business_id),
+    verificationId: r.verification_id ? String(r.verification_id) : null,
+    originalFilename: String(r.original_filename),
+    mimeType: String(r.mime_type),
+    sizeBytes: Number(r.size_bytes),
+    createdAt: String(r.created_at)
+  };
+}
+function getLatestVerificationForBusiness(businessId) {
+  const db = getDb();
+  const row = db.prepare(
+    `SELECT bv.*, u.email as reviewer_email
+       FROM business_verifications bv
+       LEFT JOIN users u ON u.id = bv.reviewer_id
+       WHERE bv.business_id = ?
+       ORDER BY COALESCE(bv.reviewed_at, bv.submitted_at, '') DESC, bv.rowid DESC
+       LIMIT 1`
+  ).get(businessId);
+  if (!row) return null;
+  const photoRows = db.prepare(
+    `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, created_at
+       FROM business_verification_photos
+       WHERE business_id = ? AND verification_id = ?
+       ORDER BY created_at ASC`
+  ).all(businessId, String(row.id));
+  return {
+    id: String(row.id),
+    businessId: String(row.business_id),
+    submittedBusinessName: String(row.submitted_business_name || ""),
+    submittedCategory: String(row.submitted_category || ""),
+    submittedAddress: String(row.submitted_address || ""),
+    submittedArea: String(row.submitted_area || ""),
+    submittedPhone: String(row.submitted_phone || ""),
+    submittedLicenseRef: String(row.submitted_license_ref || ""),
+    submittedPharmacistName: String(row.submitted_pharmacist_name || ""),
+    decisionStatus: row.decision_status,
+    reviewNote: String(row.review_note || ""),
+    reviewerId: row.reviewer_id ? String(row.reviewer_id) : null,
+    reviewerEmail: row.reviewer_email ? String(row.reviewer_email) : null,
+    submittedAt: row.submitted_at ? String(row.submitted_at) : null,
+    reviewedAt: row.reviewed_at ? String(row.reviewed_at) : null,
+    photos: photoRows.map(mapPhotoRow)
+  };
+}
+function getMerchantVerificationWorkspace(organisationId) {
+  const db = getDb();
+  const biz = db.prepare("SELECT id, verification_status FROM businesses WHERE organisation_id = ? LIMIT 1").get(organisationId);
+  if (!biz) throw new NotFoundError("Business not found for organisation.");
+  const latestVerification = getLatestVerificationForBusiness(biz.id);
+  const draftRows = db.prepare(
+    `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, created_at
+       FROM business_verification_photos
+       WHERE business_id = ? AND verification_id IS NULL
+       ORDER BY created_at ASC`
+  ).all(biz.id);
+  return {
+    verificationStatus: biz.verification_status,
+    latestVerification,
+    draftPhotos: draftRows.map(mapPhotoRow)
+  };
+}
+function uploadBusinessVerificationPhoto(params) {
+  const db = getDb();
+  const biz = db.prepare("SELECT id, verification_status FROM businesses WHERE organisation_id = ? LIMIT 1").get(params.organisationId);
+  if (!biz) throw new NotFoundError("Business not found.");
+  if (biz.verification_status === "PENDING" || biz.verification_status === "PENDING_REVIEW") {
+    throw new ConflictError("Verification is currently under review. Modifications are locked until review finishes.");
+  }
+  const countRow = db.prepare(
+    "SELECT COUNT(*) as c FROM business_verification_photos WHERE business_id = ? AND verification_id IS NULL"
+  ).get(biz.id);
+  if (countRow.c >= 8) {
+    throw new AppError(400, "TOO_MANY_DRAFT_PHOTOS", "Remove an unused draft photo before uploading another.");
+  }
+  const saved = saveVerificationImage({
+    buffer: params.buffer,
+    declaredMimeType: params.declaredMimeType
+  });
+  const id = crypto5.randomUUID();
+  const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+  const cleanName = sanitizeFilename(params.originalFilename);
+  try {
+    db.prepare(
+      `INSERT INTO business_verification_photos (
+        id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, uploaded_by, created_at
+      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`
+    ).run(id, biz.id, cleanName, saved.mimeType, saved.sizeBytes, saved.storageKey, params.userId, createdAt);
+  } catch (err) {
+    deleteVerificationImage(saved.storageKey);
+    throw err;
+  }
+  return {
+    id,
+    businessId: biz.id,
+    verificationId: null,
+    originalFilename: cleanName,
+    mimeType: saved.mimeType,
+    sizeBytes: saved.sizeBytes,
+    createdAt
+  };
+}
+function removeBusinessVerificationPhoto(organisationId, photoId) {
+  const row = withTransaction((db) => {
+    const found = db.prepare(
+      `SELECT p.id, p.storage_key, p.verification_id, b.organisation_id, b.verification_status
+         FROM business_verification_photos p
+         JOIN businesses b ON b.id = p.business_id
+         WHERE p.id = ?
+         LIMIT 1`
+    ).get(photoId);
+    if (!found) throw new NotFoundError("Photograph not found.");
+    if (found.organisation_id !== organisationId) {
+      throw new ForbiddenError("You can only manage photographs for your own business.");
+    }
+    if (found.verification_status === "PENDING" || found.verification_status === "PENDING_REVIEW") {
+      throw new ConflictError("Cannot delete photographs while verification is under administrative review.");
+    }
+    db.prepare("DELETE FROM business_verification_photos WHERE id = ?").run(photoId);
+    return found;
+  });
+  if (!row.verification_id) {
+    deleteVerificationImage(row.storage_key);
+  }
+}
+function submitBusinessVerification(params) {
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const uniquePhotoIds = Array.from(new Set(params.input.photoIds));
+  const categoryInfo = CATEGORY_MAP[params.input.businessCategory];
+  const businessId = withTransaction((db) => {
+    const biz = db.prepare("SELECT id, verification_status, pcn_license_ref, superintendent_pharmacist FROM businesses WHERE organisation_id = ? LIMIT 1").get(params.organisationId);
+    if (!biz) throw new NotFoundError("Business profile not found.");
+    if (biz.verification_status === "PENDING" || biz.verification_status === "PENDING_REVIEW") {
+      throw new ConflictError("Verification details are already pending administrative review.");
+    }
+    if (biz.verification_status === "VERIFIED") {
+      throw new ConflictError("Your business is already verified.");
+    }
+    const placeholders = uniquePhotoIds.map(() => "?").join(",");
+    const ownedPhotos = db.prepare(
+      `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, created_at
+         FROM business_verification_photos
+         WHERE id IN (${placeholders}) AND business_id = ?`
+    ).all(...uniquePhotoIds, biz.id);
+    if (ownedPhotos.length !== uniquePhotoIds.length) {
+      throw new AppError(
+        400,
+        "INVALID_VERIFICATION_PHOTOS",
+        "One or more uploaded premises photographs could not be verified for your business."
+      );
+    }
+    const verificationId = crypto5.randomUUID();
+    const cleanPcn = params.input.pcnLicenseRef?.trim() || biz.pcn_license_ref || "";
+    const cleanPharm = params.input.superintendentPharmacist?.trim() || biz.superintendent_pharmacist || "";
+    db.prepare(
+      `INSERT INTO business_verifications (
+        id, business_id, submitted_business_name, submitted_category, submitted_address, submitted_area,
+        submitted_phone, submitted_license_ref, submitted_pharmacist_name, submitted_by, submitted_at,
+        reviewer_id, decision_status, review_note, reviewed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', '', NULL)`
+    ).run(
+      verificationId,
+      biz.id,
+      params.input.businessName,
+      params.input.businessCategory,
+      params.input.address,
+      params.input.area,
+      params.input.phone,
+      cleanPcn,
+      cleanPharm,
+      params.userId,
+      nowIso
+    );
+    for (const pRow of ownedPhotos) {
+      if (pRow.verification_id === null) {
+        db.prepare("UPDATE business_verification_photos SET verification_id = ? WHERE id = ?").run(
+          verificationId,
+          String(pRow.id)
+        );
+      } else {
+        const baseStorageKey = String(pRow.storage_key).includes("-ref-") ? String(pRow.storage_key).slice(String(pRow.storage_key).lastIndexOf("-ref-") + 5) : String(pRow.storage_key);
+        db.prepare(
+          `INSERT INTO business_verification_photos (
+            id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, uploaded_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          crypto5.randomUUID(),
+          biz.id,
+          verificationId,
+          String(pRow.original_filename),
+          String(pRow.mime_type),
+          Number(pRow.size_bytes),
+          `${crypto5.randomUUID()}-ref-${baseStorageKey}`,
+          params.userId,
+          nowIso
+        );
+      }
+    }
+    db.prepare(
+      `UPDATE businesses
+       SET name = ?,
+           type = ?,
+           category_label = ?,
+           address = ?,
+           area = ?,
+           phone = ?,
+           pcn_license_ref = NULLIF(?, ''),
+           superintendent_pharmacist = NULLIF(?, ''),
+           verification_status = 'PENDING',
+           updated_at = ?
+       WHERE id = ?`
+    ).run(
+      params.input.businessName,
+      categoryInfo.businessType,
+      categoryInfo.categoryLabel,
+      params.input.address,
+      params.input.area,
+      params.input.phone,
+      cleanPcn,
+      cleanPharm,
+      nowIso,
+      biz.id
+    );
+    rebuildSearchIndex(db);
+    return biz.id;
+  });
+  createNotificationSafe({
+    userId: params.userId,
+    title: "Verification submitted",
+    message: `${params.input.businessName} is now pending review by N\xEDt\xF2s\xED Operations.`,
+    category: "SYSTEM"
+  });
+  return getLatestVerificationForBusiness(businessId);
+}
+function getAuthorizedVerificationPhoto(actor, photoId) {
+  const db = getDb();
+  const row = db.prepare(
+    `SELECT p.id, p.original_filename, p.mime_type, p.storage_key, b.organisation_id
+       FROM business_verification_photos p
+       JOIN businesses b ON b.id = p.business_id
+       WHERE p.id = ?
+       LIMIT 1`
+  ).get(photoId);
+  if (!row) {
+    throw new NotFoundError("Verification photograph not found.");
+  }
+  const isAdmin = actor.role === "ADMIN";
+  const isOwner = Boolean(actor.organisationId && actor.organisationId === row.organisation_id);
+  if (!isAdmin && !isOwner) {
+    throw new ForbiddenError("Access to private verification photographs is restricted.");
+  }
+  const actualKey = row.storage_key.includes("-ref-") ? row.storage_key.slice(row.storage_key.lastIndexOf("-ref-") + 5) : row.storage_key;
+  const buffer = readVerificationImage(actualKey);
+  if (!buffer) {
+    throw new NotFoundError("Photograph file is no longer present in storage.");
+  }
+  return {
+    buffer,
+    mimeType: row.mime_type,
+    filename: row.original_filename
+  };
+}
 
 // src/server/routes/authRoutes.ts
-import crypto6 from "node:crypto";
+import crypto8 from "node:crypto";
 import { Router } from "express";
 import { z as z2 } from "zod";
 
@@ -1915,7 +2649,8 @@ var buckets = /* @__PURE__ */ new Map();
 function rateLimit(options) {
   return (req, res, next) => {
     const ip = req.ip || req.socket.remoteAddress || "unknown";
-    const key = `${options.keyPrefix}:${ip}`;
+    const actor = req.authUser?.id ? `user:${req.authUser.id}` : ip;
+    const key = `${options.keyPrefix}:${actor}`;
     const now = Date.now();
     const existing = buckets.get(key);
     if (!existing || existing.resetAt <= now) {
@@ -1960,9 +2695,9 @@ var registerMerchantSchema = z.object({
   phone: z.string().trim().min(10).max(20),
   password: z.string().min(8).max(128),
   businessName: z.string().trim().min(2, "Enter business name").max(120),
-  businessType: z.enum(["PHARMACY", "RESTAURANT", "LOCAL_BUSINESS"]),
-  area: z.string().trim().min(2).max(60),
-  address: z.string().trim().min(5).max(240),
+  businessType: z.enum(["PHARMACY", "RESTAURANT", "LOCAL_BUSINESS"]).default("RESTAURANT"),
+  area: z.string().trim().min(2).max(60).optional().default("Oke-Fia"),
+  address: z.string().trim().min(3).max(240).optional().default("Osogbo"),
   landmark: z.string().trim().max(160).optional().default(""),
   pcnLicenseRef: z.string().trim().max(80).optional().default(""),
   superintendentPharmacist: z.string().trim().max(100).optional().default("")
@@ -2096,10 +2831,28 @@ var createSupportTicketSchema = z.object({
   category: z.enum(["ENQUIRY_ISSUE", "ORDER_DELIVERY", "VERIFICATION", "PAYMENT", "GENERAL"]),
   description: z.string().trim().min(10).max(800)
 });
+var submitBusinessVerificationSchema = z.object({
+  businessName: z.string().trim().min(2, "Enter your business name").max(120),
+  businessCategory: z.enum(["PHARMACY", "RESTAURANT", "RETAIL", "OTHER_LOCAL_BUSINESS"]),
+  address: z.string().trim().min(5, "Enter your street address or operating location").max(240),
+  area: z.string().trim().min(2, "Select your Osogbo operating area").max(60).default("Oke-Fia"),
+  phone: z.string().trim().min(10, "Enter a valid business phone number").max(20),
+  photoIds: z.array(z.string().uuid("Invalid photograph reference")).min(1, "Upload at least one photograph of your physical business premises").max(5, "Attach up to 5 photographs"),
+  pcnLicenseRef: z.string().trim().max(80).optional().default(""),
+  superintendentPharmacist: z.string().trim().max(100).optional().default("")
+});
 var adminVerifyBusinessSchema = z.object({
-  verificationStatus: z.enum(["VERIFIED", "PENDING_REVIEW", "UNVERIFIED", "REJECTED", "SUSPENDED"]),
-  hoursVerified: z.boolean(),
-  reviewNote: z.string().trim().min(3).max(300)
+  verificationStatus: z.enum([
+    "VERIFIED",
+    "PENDING",
+    "PENDING_REVIEW",
+    "UNVERIFIED",
+    "REJECTED",
+    "RESUBMISSION_REQUIRED",
+    "SUSPENDED"
+  ]),
+  hoursVerified: z.boolean().default(true),
+  reviewNote: z.string().trim().min(3, "Enter a review note for audit history").max(300)
 });
 var createPurchaseIntentSchema = z.object({
   intentType: z.enum(["DIRECT_CHECKOUT", "CART_CHECKOUT", "PHARMACY_ENQUIRY"]),
@@ -2132,91 +2885,11 @@ var createPurchaseIntentSchema = z.object({
   }).optional()
 });
 
-// src/server/services/jobScheduler.ts
-import crypto3 from "node:crypto";
-function createNotificationSafe(params) {
-  try {
-    const db = getDb();
-    db.prepare(
-      "INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
-    ).run(crypto3.randomUUID(), params.userId, params.title, params.message, params.category, (/* @__PURE__ */ new Date()).toISOString());
-  } catch (err) {
-    logObservedError("notification_dispatch", err);
-  }
-}
-function expireOverdueEnquiries() {
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  return withTransaction((db) => {
-    const overdue = db.prepare(
-      `SELECT e.id, e.reference_code, e.customer_id, b.name as business_name
-         FROM availability_enquiries e
-         JOIN businesses b ON b.id = e.business_id
-         WHERE e.status IN ('PENDING', 'RESPONDED') AND e.expires_at <= ?`
-    ).all(nowIso);
-    if (overdue.length === 0) return 0;
-    const updateStmt = db.prepare(
-      "UPDATE availability_enquiries SET status = 'EXPIRED', updated_at = ? WHERE id = ?"
-    );
-    for (const row of overdue) {
-      updateStmt.run(nowIso, row.id);
-      createNotificationSafe({
-        userId: row.customer_id,
-        title: `Enquiry ${row.reference_code} expired`,
-        message: `${row.business_name} did not confirm within the response window. You may submit a fresh enquiry to another verified pharmacy.`,
-        category: "ENQUIRY"
-      });
-    }
-    return overdue.length;
-  });
-}
-function runPendingBackgroundJobs() {
-  const expiredCount = expireOverdueEnquiries();
-  const db = getDb();
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const jobs = db.prepare(
-    `SELECT id, job_type, payload_json, attempts
-       FROM background_jobs
-       WHERE status = 'PENDING' AND run_at <= ?
-       ORDER BY run_at ASC
-       LIMIT 25`
-  ).all(nowIso);
-  let processed = 0;
-  for (const job of jobs) {
-    try {
-      db.prepare("UPDATE background_jobs SET status = 'RUNNING', attempts = attempts + 1, updated_at = ? WHERE id = ?").run(
-        nowIso,
-        job.id
-      );
-      const payload = JSON.parse(job.payload_json);
-      if (job.job_type === "DISPATCH_NOTIFICATION" && typeof payload.userId === "string") {
-        createNotificationSafe({
-          userId: payload.userId,
-          title: String(payload.title || "N\xEDt\xF2s\xED Update"),
-          message: String(payload.message || ""),
-          category: payload.category || "SYSTEM"
-        });
-      }
-      db.prepare("UPDATE background_jobs SET status = 'COMPLETED', updated_at = ? WHERE id = ?").run(nowIso, job.id);
-      processed += 1;
-    } catch (err) {
-      const nextStatus = job.attempts + 1 >= 3 ? "FAILED" : "PENDING";
-      db.prepare("UPDATE background_jobs SET status = ?, last_error = ?, updated_at = ? WHERE id = ?").run(
-        nextStatus,
-        err instanceof Error ? err.message : String(err),
-        nowIso,
-        job.id
-      );
-      logObservedError(`background_job:${job.job_type}`, err);
-    }
-  }
-  return { processed, expiredCount };
-}
-
 // src/server/services/googleAuthService.ts
-import crypto5 from "node:crypto";
+import crypto7 from "node:crypto";
 
 // src/server/services/analyticsService.ts
-import crypto4 from "node:crypto";
+import crypto6 from "node:crypto";
 var FORBIDDEN_HEALTH_KEYS = /* @__PURE__ */ new Set([
   "requestedQuery",
   "medicineName",
@@ -2237,7 +2910,7 @@ function trackAnalyticsEvent(eventName, actorRole, metadata = {}) {
     const db = getDb();
     db.prepare(
       "INSERT INTO analytics_events (id, event_name, actor_role, metadata_json, created_at) VALUES (?, ?, ?, ?, ?)"
-    ).run(crypto4.randomUUID(), eventName, actorRole, JSON.stringify(sanitized), (/* @__PURE__ */ new Date()).toISOString());
+    ).run(crypto6.randomUUID(), eventName, actorRole, JSON.stringify(sanitized), (/* @__PURE__ */ new Date()).toISOString());
   } catch {
   }
 }
@@ -2334,6 +3007,9 @@ function getGoogleRedirectUri(req) {
     try {
       const parsed = new URL(explicitRedirect);
       if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        if (!parsed.pathname || parsed.pathname === "/") {
+          return `${parsed.origin}/api/auth/google/callback`;
+        }
         return parsed.toString();
       }
     } catch {
@@ -2413,10 +3089,10 @@ async function verifyGoogleIdTokenWithJwks(idToken, expectedNonce, expectedClien
   }
   let signatureValid = false;
   try {
-    const publicKey = crypto5.createPublicKey({ key: jwk, format: "jwk" });
+    const publicKey = crypto7.createPublicKey({ key: jwk, format: "jwk" });
     const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
     const signature = Buffer.from(signatureB64, "base64url");
-    signatureValid = crypto5.verify("RSA-SHA256", signingInput, publicKey, signature);
+    signatureValid = crypto7.verify("RSA-SHA256", signingInput, publicKey, signature);
   } catch {
     signatureValid = false;
   }
@@ -2465,10 +3141,10 @@ function createGoogleAuthUrl(params) {
     );
   }
   const db = getDb();
-  const state = crypto5.randomBytes(24).toString("base64url");
-  const nonce = crypto5.randomBytes(24).toString("base64url");
-  const codeVerifier = crypto5.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto5.createHash("sha256").update(codeVerifier).digest("base64url");
+  const state = crypto7.randomBytes(24).toString("base64url");
+  const nonce = crypto7.randomBytes(24).toString("base64url");
+  const codeVerifier = crypto7.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto7.createHash("sha256").update(codeVerifier).digest("base64url");
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + 10 * 60 * 1e3).toISOString();
@@ -2656,7 +3332,7 @@ async function handleGoogleCallback(query, deps = {}) {
               `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
                  VALUES (?, ?, 'GOOGLE', ?, ?, 1, ?, ?, ?)`
             ).run(
-              crypto5.randomUUID(),
+              crypto7.randomUUID(),
               existingUser.id,
               identity.sub,
               identity.email,
@@ -2666,7 +3342,7 @@ async function handleGoogleCallback(query, deps = {}) {
             );
           }
         } else {
-          userId = crypto5.randomUUID();
+          userId = crypto7.randomUUID();
           isNewAccount = true;
           txDb.prepare(
             `INSERT INTO users (
@@ -2677,7 +3353,7 @@ async function handleGoogleCallback(query, deps = {}) {
             `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
                VALUES (?, ?, 'GOOGLE', ?, ?, 1, ?, ?, ?)`
           ).run(
-            crypto5.randomUUID(),
+            crypto7.randomUUID(),
             userId,
             identity.sub,
             identity.email,
@@ -2696,7 +3372,7 @@ async function handleGoogleCallback(query, deps = {}) {
       if (stateRow.intent_id) {
         txDb.prepare("UPDATE purchase_intents SET user_id = COALESCE(user_id, ?), updated_at = ? WHERE id = ?").run(userId, txNow, stateRow.intent_id);
       }
-      const handoffCode = crypto5.randomBytes(24).toString("base64url");
+      const handoffCode = crypto7.randomBytes(24).toString("base64url");
       const handoffExpires = new Date(Date.now() + 2 * 60 * 1e3).toISOString();
       txDb.prepare(
         `INSERT INTO oauth_handoffs (
@@ -2773,13 +3449,14 @@ var authRouter = Router();
 var authLimiter = rateLimit({ keyPrefix: "auth", windowMs: 6e4, maxRequests: 30 });
 authRouter.post("/register", authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, "register a new customer account");
     const input = registerCustomerSchema.parse(req.body);
     const db = getDb();
     const existing = db.prepare("SELECT id FROM users WHERE email = ? LIMIT 1").get(input.email);
     if (existing) {
       throw new ConflictError("An account with this email already exists.");
     }
-    const id = crypto6.randomUUID();
+    const id = crypto8.randomUUID();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     db.prepare(
       `INSERT INTO users (
@@ -2804,6 +3481,7 @@ authRouter.post("/register", authLimiter, (req, res, next) => {
     });
     const user = loadAuthUserById(id);
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, user });
   } catch (err) {
     next(err);
@@ -2811,6 +3489,7 @@ authRouter.post("/register", authLimiter, (req, res, next) => {
 });
 authRouter.post("/register-merchant", authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, "register a new business account");
     const input = registerMerchantSchema.parse(req.body);
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const result = withTransaction((db) => {
@@ -2818,11 +3497,11 @@ authRouter.post("/register-merchant", authLimiter, (req, res, next) => {
       if (existing) {
         throw new ConflictError("An account with this email already exists.");
       }
-      const userId = crypto6.randomUUID();
-      const orgId = crypto6.randomUUID();
-      const bizId = crypto6.randomUUID();
+      const userId = crypto8.randomUUID();
+      const orgId = crypto8.randomUUID();
+      const bizId = crypto8.randomUUID();
       const baseSlug = input.businessName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-      const slug = `${baseSlug}-${crypto6.randomInt(100, 999)}`;
+      const slug = `${baseSlug || "business"}-${crypto8.randomInt(100, 999)}`;
       db.prepare(
         `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'MERCHANT_OWNER', ?, '', ?, ?)`
@@ -2835,7 +3514,7 @@ authRouter.post("/register-merchant", authLimiter, (req, res, next) => {
       );
       db.prepare(
         "INSERT INTO organisation_memberships (id, organisation_id, user_id, role, created_at) VALUES (?, ?, ?, 'MERCHANT_OWNER', ?)"
-      ).run(crypto6.randomUUID(), orgId, userId, nowIso);
+      ).run(crypto8.randomUUID(), orgId, userId, nowIso);
       const defaultHero = input.businessType === "PHARMACY" ? "/images/pharm_oluyole_store.jpg" : input.businessType === "RESTAURANT" ? "/images/rest_oriolokun_dining.jpg" : "/images/local_odua_botanical.jpg";
       db.prepare(
         `INSERT INTO businesses (
@@ -2843,16 +3522,16 @@ authRouter.post("/register-merchant", authLimiter, (req, res, next) => {
           verification_status, pcn_license_ref, superintendent_pharmacist,
           area, address, landmark, latitude, longitude, phone, email, hero_image_url,
           is_featured, hours_verified, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?, ?, ?, 7.7710, 4.5560, ?, ?, ?, 0, 0, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'UNVERIFIED', ?, ?, ?, ?, ?, 7.7710, 4.5560, ?, ?, ?, 0, 0, ?, ?)`
       ).run(
         bizId,
         orgId,
         slug,
         input.businessName,
         input.businessType,
-        input.businessType === "PHARMACY" ? "Community Pharmacy (Pending Verification)" : input.businessType === "RESTAURANT" ? "Independent Kitchen" : "Local Business",
-        "Newly onboarded Osogbo partner awaiting verification review.",
-        "Provider details submitted for N\xEDt\xF2s\xED operations verification.",
+        input.businessType === "PHARMACY" ? "Community Pharmacy" : input.businessType === "RESTAURANT" ? "Independent Kitchen" : "Local Business",
+        "Newly registered Osogbo business awaiting verification.",
+        "Complete business verification from your dashboard to go live in public discovery.",
         input.pcnLicenseRef || null,
         input.superintendentPharmacist || null,
         input.area,
@@ -2867,13 +3546,14 @@ authRouter.post("/register-merchant", authLimiter, (req, res, next) => {
       for (let day = 0; day < 7; day++) {
         db.prepare(
           "INSERT INTO business_hours (id, business_id, day_of_week, open_time, close_time, is_closed) VALUES (?, ?, ?, ?, ?, 0)"
-        ).run(crypto6.randomUUID(), bizId, day, "08:30", "20:30");
+        ).run(crypto8.randomUUID(), bizId, day, "08:30", "20:30");
       }
       rebuildSearchIndex(db);
       return userId;
     });
     const user = loadAuthUserById(result);
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.status(201).json({ token, user });
   } catch (err) {
     next(err);
@@ -2881,6 +3561,7 @@ authRouter.post("/register-merchant", authLimiter, (req, res, next) => {
 });
 authRouter.post("/login", authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, "sign into a different account");
     const input = loginSchema.parse(req.body);
     const db = getDb();
     const row = db.prepare("SELECT id, password_hash, is_suspended FROM users WHERE email = ? LIMIT 1").get(input.email.toLowerCase());
@@ -2893,6 +3574,7 @@ authRouter.post("/login", authLimiter, (req, res, next) => {
     const user = loadAuthUserById(row.id);
     if (!user) throw new UnauthorizedError("Unable to load account.");
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.json({ token, user });
   } catch (err) {
     next(err);
@@ -2914,18 +3596,19 @@ var adminClaimOrLoginSchema = z2.object({
 });
 authRouter.post("/admin/claim", authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, "sign into operations admin");
     const input = adminClaimOrLoginSchema.parse(req.body);
     const envPasscode = process.env.NITOSI_ADMIN_PASSCODE?.trim();
     const db = getDb();
     if (envPasscode) {
       const passBuf = Buffer.from(input.password, "utf8");
       const envBuf = Buffer.from(envPasscode, "utf8");
-      if (passBuf.length !== envBuf.length || !crypto6.timingSafeEqual(passBuf, envBuf)) {
+      if (passBuf.length !== envBuf.length || !crypto8.timingSafeEqual(passBuf, envBuf)) {
         throw new UnauthorizedError("Invalid operations passcode.");
       }
       let adminRow = db.prepare("SELECT id FROM users WHERE role = 'ADMIN' AND email = ? LIMIT 1").get(input.email.toLowerCase());
       if (!adminRow) {
-        const id = crypto6.randomUUID();
+        const id = crypto8.randomUUID();
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         db.prepare(
           `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -2935,6 +3618,7 @@ authRouter.post("/admin/claim", authLimiter, (req, res, next) => {
       }
       const user2 = loadAuthUserById(adminRow.id);
       const token2 = signAuthToken(user2.id, user2.role);
+      setSessionCookie(req, res, token2);
       res.json({ token: token2, user: user2 });
       return;
     }
@@ -2950,7 +3634,7 @@ authRouter.post("/admin/claim", authLimiter, (req, res, next) => {
       if (emailConflict) {
         throw new ConflictError("Use a dedicated operations email not already registered as a customer or merchant.");
       }
-      const id = crypto6.randomUUID();
+      const id = crypto8.randomUUID();
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       txDb.prepare(
         `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
@@ -2967,10 +3651,22 @@ authRouter.post("/admin/claim", authLimiter, (req, res, next) => {
     });
     const user = loadAuthUserById(userId);
     const token = signAuthToken(user.id, user.role);
+    setSessionCookie(req, res, token);
     res.json({ token, user });
   } catch (err) {
     next(err);
   }
+});
+authRouter.get("/session", (req, res) => {
+  res.json({
+    authenticated: Boolean(req.authUser),
+    user: req.authUser ?? null
+  });
+});
+authRouter.post("/logout", (req, res) => {
+  revokeAuthSession(req.authSessionId);
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 authRouter.get("/me", requireAuth, (req, res) => {
   res.json({ user: req.authUser });
@@ -3026,8 +3722,8 @@ authRouter.post("/support-tickets", requireAuth, (req, res, next) => {
   try {
     const input = createSupportTicketSchema.parse(req.body);
     const db = getDb();
-    const id = crypto6.randomUUID();
-    const ref = `TKT-OSG-${crypto6.randomInt(1e3, 9999)}`;
+    const id = crypto8.randomUUID();
+    const ref = `TKT-OSG-${crypto8.randomInt(1e3, 9999)}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     db.prepare(
       `INSERT INTO support_tickets (id, reference_code, user_id, subject, category, description, status, created_at, updated_at)
@@ -3060,6 +3756,7 @@ authRouter.get("/google/status", (req, res) => {
 });
 authRouter.get("/google/url", authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, "sign in with Google");
     const returnRoute = typeof req.query.returnRoute === "string" ? req.query.returnRoute : "home";
     const intentId = typeof req.query.intentId === "string" ? req.query.intentId : null;
     const flowMode = req.query.flowMode === "redirect" ? "redirect" : "popup";
@@ -3176,8 +3873,10 @@ var exchangeSchema = z2.object({
 });
 authRouter.post("/google/exchange", authLimiter, (req, res, next) => {
   try {
+    rejectIfAuthenticated(req, "complete another Google sign-in");
     const { code } = exchangeSchema.parse(req.body);
     const result = exchangeGoogleHandoff(code);
+    setSessionCookie(req, res, result.token);
     res.json(result);
   } catch (err) {
     next(err);
@@ -3188,33 +3887,49 @@ authRouter.post("/google/exchange", authLimiter, (req, res, next) => {
 import { Router as Router2 } from "express";
 
 // src/server/services/searchService.ts
-function computeIsOpenNow(hours, hoursVerified) {
-  if (!hoursVerified || hours.length === 0) return false;
+var DEFAULT_DISCOVERY_LIMIT = 5;
+var MAX_DISCOVERY_LIMIT = 20;
+function getLagosNowParts() {
   const lagosNow = new Date(Date.now() + 60 * 60 * 1e3);
-  const day = lagosNow.getUTCDay();
+  const dayOfWeek = lagosNow.getUTCDay();
   const hh = String(lagosNow.getUTCHours()).padStart(2, "0");
   const mm = String(lagosNow.getUTCMinutes()).padStart(2, "0");
-  const currentHHMM = `${hh}:${mm}`;
-  const today = hours.find((h) => h.dayOfWeek === day);
+  return { dayOfWeek, currentHHMM: `${hh}:${mm}` };
+}
+function computeIsOpenNow(hours, hoursVerified) {
+  if (!hoursVerified || hours.length === 0) return false;
+  const { dayOfWeek, currentHHMM } = getLagosNowParts();
+  const today = hours.find((h) => h.dayOfWeek === dayOfWeek);
   if (!today || today.isClosed) return false;
   return currentHHMM >= today.openTime && currentHHMM <= today.closeTime;
 }
-function loadHoursForBusiness(businessId) {
+function loadHoursForBusinessIds(businessIds) {
+  const result = /* @__PURE__ */ new Map();
+  if (businessIds.length === 0) return result;
   const db = getDb();
+  const placeholders = businessIds.map(() => "?").join(",");
   const rows = db.prepare(
-    "SELECT day_of_week, open_time, close_time, is_closed FROM business_hours WHERE business_id = ? ORDER BY day_of_week ASC"
-  ).all(businessId);
-  return rows.map((r) => ({
-    dayOfWeek: r.day_of_week,
-    openTime: r.open_time,
-    closeTime: r.close_time,
-    isClosed: r.is_closed === 1
-  }));
+    `SELECT business_id, day_of_week, open_time, close_time, is_closed
+       FROM business_hours
+       WHERE business_id IN (${placeholders})
+       ORDER BY day_of_week ASC`
+  ).all(...businessIds);
+  for (const r of rows) {
+    const list = result.get(r.business_id) || [];
+    list.push({
+      dayOfWeek: r.day_of_week,
+      openTime: r.open_time,
+      closeTime: r.close_time,
+      isClosed: r.is_closed === 1
+    });
+    result.set(r.business_id, list);
+  }
+  return result;
 }
-function mapBusinessRow(row) {
+function mapBusinessRow(row, hoursMap) {
   const id = String(row.id);
   const hoursVerified = Number(row.hours_verified) === 1;
-  const hours = loadHoursForBusiness(id);
+  const hours = hoursMap.get(id) || [];
   return {
     id,
     organisationId: String(row.organisation_id),
@@ -3240,7 +3955,8 @@ function mapBusinessRow(row) {
     hoursVerified,
     isOpenNow: computeIsOpenNow(hours, hoursVerified),
     hours,
-    averageResponseMinutes: row.average_response_minutes !== null ? Number(row.average_response_minutes) : null
+    averageResponseMinutes: row.average_response_minutes !== null ? Number(row.average_response_minutes) : null,
+    createdAt: String(row.created_at)
   };
 }
 function isDemoDiscoveryVisible() {
@@ -3280,6 +3996,85 @@ function isPharmacyCheckoutEnabled() {
   const row = db.prepare("SELECT value FROM system_configurations WHERE key = 'pharmacy_online_checkout_enabled' LIMIT 1").get();
   return row?.value === "true";
 }
+function encodeCursor(cursor) {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+function decodeCursor(raw) {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (parsed.d !== 0 && parsed.d !== 1 || typeof parsed.c !== "string" || !parsed.c || typeof parsed.i !== "string" || !parsed.i) {
+      throw new Error("Malformed cursor fields");
+    }
+    return { d: parsed.d, c: parsed.c, i: parsed.i };
+  } catch {
+    throw new AppError(400, "INVALID_CURSOR", "Invalid pagination cursor.");
+  }
+}
+function listBusinessesPaginated(filters) {
+  const db = getDb();
+  const rawLimit = typeof filters?.limit === "number" && Number.isFinite(filters.limit) ? Math.trunc(filters.limit) : DEFAULT_DISCOVERY_LIMIT;
+  const limit = Math.min(MAX_DISCOVERY_LIMIT, Math.max(1, rawLimit));
+  const clauses = ["b.verification_status = 'VERIFIED'"];
+  const params = [];
+  if (!isDemoDiscoveryVisible()) {
+    clauses.push("b.is_demo = 0");
+  }
+  if (filters?.type) {
+    clauses.push("b.type = ?");
+    params.push(filters.type);
+  }
+  if (filters?.area && filters.area !== "All Osogbo") {
+    clauses.push("b.area = ?");
+    params.push(filters.area);
+  }
+  if (filters?.openNowOnly) {
+    const { dayOfWeek, currentHHMM } = getLagosNowParts();
+    clauses.push(
+      `b.hours_verified = 1 AND EXISTS (
+        SELECT 1 FROM business_hours bh
+        WHERE bh.business_id = b.id
+          AND bh.day_of_week = ?
+          AND bh.is_closed = 0
+          AND bh.open_time <= ?
+          AND bh.close_time >= ?
+      )`
+    );
+    params.push(dayOfWeek, currentHHMM, currentHHMM);
+  }
+  if (filters?.cursor) {
+    const cur = decodeCursor(filters.cursor);
+    clauses.push(
+      `(b.is_demo > ? OR (b.is_demo = ? AND (b.created_at < ? OR (b.created_at = ? AND b.id < ?))))`
+    );
+    params.push(cur.d, cur.d, cur.c, cur.c, cur.i);
+  }
+  const whereSql = `WHERE ${clauses.join(" AND ")}`;
+  const rows = db.prepare(
+    `SELECT b.id, b.organisation_id, b.slug, b.name, b.type, b.category_label, b.tagline, b.description,
+              b.verification_status, b.pcn_license_ref, b.superintendent_pharmacist,
+              b.area, b.address, b.landmark, b.latitude, b.longitude, b.phone, b.email, b.hero_image_url,
+              b.is_featured, b.is_demo, b.hours_verified, b.average_response_minutes, b.created_at
+       FROM businesses b
+       ${whereSql}
+       ORDER BY b.is_demo ASC, b.created_at DESC, b.id DESC
+       LIMIT ?`
+  ).all(...params, limit + 1);
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const hoursMap = loadHoursForBusinessIds(pageRows.map((r) => String(r.id)));
+  const businesses = pageRows.map((r) => mapBusinessRow(r, hoursMap));
+  const lastRow = pageRows[pageRows.length - 1];
+  const nextCursor = hasMore && lastRow ? encodeCursor({
+    d: Number(lastRow.is_demo ?? 0) === 1 ? 1 : 0,
+    c: String(lastRow.created_at),
+    i: String(lastRow.id)
+  }) : null;
+  return {
+    businesses,
+    nextCursor,
+    hasMore
+  };
+}
 function listBusinesses(filters) {
   const db = getDb();
   const clauses = [];
@@ -3308,14 +4103,11 @@ function listBusinesses(filters) {
     `SELECT * FROM businesses ${whereSql}
        ORDER BY is_demo ASC,
                 CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END,
-                hours_verified DESC,
-                name ASC`
+                created_at DESC,
+                id DESC`
   ).all(...params);
-  const mapped = rows.map(mapBusinessRow).sort((a, b) => {
-    if (a.isDemo !== b.isDemo) return a.isDemo ? 1 : -1;
-    if (a.isOpenNow !== b.isOpenNow) return a.isOpenNow ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
+  const hoursMap = loadHoursForBusinessIds(rows.map((r) => String(r.id)));
+  const mapped = rows.map((r) => mapBusinessRow(r, hoursMap));
   if (filters?.openNowOnly) {
     return mapped.filter((b) => b.hoursVerified && b.isOpenNow);
   }
@@ -3333,7 +4125,8 @@ function getBusinessBySlugOrId(slugOrId, options) {
   const extraSql = extraClauses.length > 0 ? `AND ${extraClauses.join(" AND ")}` : "";
   const row = db.prepare(`SELECT * FROM businesses WHERE (slug = ? OR id = ?) ${extraSql} LIMIT 1`).get(slugOrId, slugOrId);
   if (!row) return null;
-  const business = mapBusinessRow(row);
+  const hoursMap = loadHoursForBusinessIds([String(row.id)]);
+  const business = mapBusinessRow(row, hoursMap);
   const productRows = db.prepare("SELECT * FROM pharmacy_products WHERE business_id = ? ORDER BY availability_confidence ASC, name ASC").all(business.id);
   const pharmacyProducts = productRows.map(
     (p) => mapPharmacyProductRow(p, business)
@@ -3514,13 +4307,28 @@ publicRouter.get("/search", (req, res) => {
   });
   res.json(results);
 });
-publicRouter.get("/businesses", (req, res) => {
-  const type = typeof req.query.type === "string" ? req.query.type : void 0;
-  const area = typeof req.query.area === "string" ? req.query.area : void 0;
-  const verifiedOnly = req.query.verifiedOnly === "true";
-  const openNowOnly = req.query.openNowOnly === "true";
-  const businesses = listBusinesses({ type, area, verifiedOnly, openNowOnly });
-  res.json({ businesses });
+var VALID_BUSINESS_TYPES = /* @__PURE__ */ new Set(["PHARMACY", "RESTAURANT", "LOCAL_BUSINESS"]);
+publicRouter.get("/businesses", (req, res, next) => {
+  try {
+    const rawType = typeof req.query.type === "string" ? req.query.type : void 0;
+    const type = rawType && VALID_BUSINESS_TYPES.has(rawType) ? rawType : void 0;
+    const area = typeof req.query.area === "string" ? req.query.area : void 0;
+    const verifiedOnly = req.query.verifiedOnly === "true";
+    const openNowOnly = req.query.openNowOnly === "true";
+    const cursor = typeof req.query.cursor === "string" && req.query.cursor.trim() ? req.query.cursor.trim() : null;
+    const parsedLimit = typeof req.query.limit === "string" && req.query.limit.trim() !== "" ? Number.parseInt(req.query.limit, 10) : DEFAULT_DISCOVERY_LIMIT;
+    const result = listBusinessesPaginated({
+      type,
+      area,
+      verifiedOnly,
+      openNowOnly,
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : DEFAULT_DISCOVERY_LIMIT,
+      cursor
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
 });
 publicRouter.get("/businesses/:slugOrId", (req, res, next) => {
   const details = getBusinessBySlugOrId(req.params.slugOrId);
@@ -3535,7 +4343,7 @@ publicRouter.get("/businesses/:slugOrId", (req, res, next) => {
 import { Router as Router3 } from "express";
 
 // src/server/services/pharmacyService.ts
-import crypto7 from "node:crypto";
+import crypto9 from "node:crypto";
 
 // src/shared/stateMachines.ts
 var ENQUIRY_TRANSITIONS = {
@@ -3671,8 +4479,8 @@ function createAvailabilityEnquiry(customer, input) {
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + expiryMins * 60 * 1e3).toISOString();
-  const id = crypto7.randomUUID();
-  const referenceCode = `ENQ-OSG-${crypto7.randomInt(1e3, 9999)}`;
+  const id = crypto9.randomUUID();
+  const referenceCode = `ENQ-OSG-${crypto9.randomInt(1e3, 9999)}`;
   const created = withTransaction((db) => {
     const biz = db.prepare("SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = ? AND type = 'PHARMACY' LIMIT 1").get(input.businessId);
     if (!biz) {
@@ -3803,7 +4611,7 @@ function respondToEnquiry(merchantUser, organisationId, enquiryId, input) {
         pharmacist_note = excluded.pharmacist_note,
         created_at = excluded.created_at`
     ).run(
-      crypto7.randomUUID(),
+      crypto9.randomUUID(),
       enquiryId,
       merchantUser.id,
       merchantUser.fullName,
@@ -3868,11 +4676,11 @@ function cancelCustomerEnquiry(customerId, enquiryId) {
 // src/server/routes/enquiryRoutes.ts
 var enquiryRouter = Router3();
 var enquiryLimiter = rateLimit({ keyPrefix: "enquiry", windowMs: 6e4, maxRequests: 20 });
-enquiryRouter.get("/mine", requireAuth, (req, res) => {
+enquiryRouter.get("/mine", requireRole("CUSTOMER"), (req, res) => {
   const enquiries = listCustomerEnquiries(req.authUser.id);
   res.json({ enquiries });
 });
-enquiryRouter.post("/", requireAuth, enquiryLimiter, (req, res, next) => {
+enquiryRouter.post("/", requireRole("CUSTOMER"), enquiryLimiter, (req, res, next) => {
   try {
     const input = createEnquirySchema.parse(req.body);
     const enquiry = createAvailabilityEnquiry(req.authUser, {
@@ -3888,7 +4696,7 @@ enquiryRouter.post("/", requireAuth, enquiryLimiter, (req, res, next) => {
     next(err);
   }
 });
-enquiryRouter.post("/:id/cancel", requireAuth, (req, res, next) => {
+enquiryRouter.post("/:id/cancel", requireRole("CUSTOMER"), (req, res, next) => {
   try {
     const enquiry = cancelCustomerEnquiry(req.authUser.id, String(req.params.id));
     res.json({ enquiry });
@@ -3901,10 +4709,10 @@ enquiryRouter.post("/:id/cancel", requireAuth, (req, res, next) => {
 import { Router as Router4 } from "express";
 
 // src/server/services/orderService.ts
-import crypto9 from "node:crypto";
+import crypto11 from "node:crypto";
 
 // src/server/services/deliveryService.ts
-import crypto8 from "node:crypto";
+import crypto10 from "node:crypto";
 function assignPartnerDeliveryForOrder(db, orderId, deliveryArea) {
   const existing = db.prepare("SELECT id FROM delivery_requests WHERE order_id = ? LIMIT 1").get(orderId);
   if (existing) return;
@@ -3915,7 +4723,7 @@ function assignPartnerDeliveryForOrder(db, orderId, deliveryArea) {
   db.prepare(
     `INSERT INTO delivery_requests (id, order_id, partner_id, status, estimated_minutes, is_approaching_destination, created_at, updated_at)
      VALUES (?, ?, ?, 'ASSIGNED', 25, 0, ?, ?)`
-  ).run(crypto8.randomUUID(), orderId, matched.id, nowIso, nowIso);
+  ).run(crypto10.randomUUID(), orderId, matched.id, nowIso, nowIso);
 }
 function updateDeliveryProgress(actor, orderId, input) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -4044,9 +4852,9 @@ function hydrateOrders(orderRows) {
 }
 function createOrder(customer, input) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const orderId = crypto9.randomUUID();
-  const orderNumber = `ORD-OSG-${crypto9.randomInt(1e3, 9999)}`;
-  const paymentReference = `${input.paymentProvider === "FLUTTERWAVE" ? "FLW" : "PSK"}-NIT-${crypto9.randomInt(1e5, 999999)}`;
+  const orderId = crypto11.randomUUID();
+  const orderNumber = `ORD-OSG-${crypto11.randomInt(1e3, 9999)}`;
+  const paymentReference = `${input.paymentProvider === "FLUTTERWAVE" ? "FLW" : "PSK"}-NIT-${crypto11.randomInt(1e5, 999999)}`;
   const idempotencyKey = input.idempotencyKey?.trim() || null;
   const intentId = input.intentId?.trim() || null;
   const orderChannel = input.orderChannel === "USSD" ? "USSD" : "WEB";
@@ -4254,7 +5062,7 @@ function createOrder(customer, input) {
     );
     for (const item of resolvedItems) {
       itemInsert.run(
-        crypto9.randomUUID(),
+        crypto11.randomUUID(),
         orderId,
         item.menuItemId,
         item.pharmacyProductId,
@@ -4268,7 +5076,7 @@ function createOrder(customer, input) {
     db.prepare(
       "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?)"
     ).run(
-      crypto9.randomUUID(),
+      crypto11.randomUUID(),
       orderId,
       initialStatus,
       initialNote,
@@ -4278,7 +5086,7 @@ function createOrder(customer, input) {
     db.prepare(
       `INSERT INTO payments (id, order_id, provider, reference, amount_kobo, currency, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 'NGN', 'PENDING', ?, ?)`
-    ).run(crypto9.randomUUID(), orderId, input.paymentProvider, paymentReference, totals.totalKobo, nowIso, nowIso);
+    ).run(crypto11.randomUUID(), orderId, input.paymentProvider, paymentReference, totals.totalKobo, nowIso, nowIso);
     const fullRow = db.prepare(
       `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
                 b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
@@ -4370,7 +5178,7 @@ function transitionMerchantOrderStatus(merchantUser, organisationId, orderId, ne
     db.prepare(
       "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?)"
     ).run(
-      crypto9.randomUUID(),
+      crypto11.randomUUID(),
       orderId,
       nextStatus,
       note || `Status updated to ${nextStatus.replace(/_/g, " ").toLowerCase()}`,
@@ -4413,11 +5221,11 @@ function transitionMerchantOrderStatus(merchantUser, organisationId, orderId, ne
 // src/server/routes/orderRoutes.ts
 var orderRouter = Router4();
 var orderLimiter = rateLimit({ keyPrefix: "order", windowMs: 6e4, maxRequests: 20 });
-orderRouter.get("/mine", requireAuth, (req, res) => {
+orderRouter.get("/mine", requireRole("CUSTOMER"), (req, res) => {
   const orders = listCustomerOrders(req.authUser.id);
   res.json({ orders });
 });
-orderRouter.post("/", requireAuth, orderLimiter, (req, res, next) => {
+orderRouter.post("/", requireRole("CUSTOMER"), orderLimiter, (req, res, next) => {
   try {
     const input = createOrderSchema.parse(req.body);
     const order = createOrder(req.authUser, {
@@ -4448,8 +5256,8 @@ import { Router as Router5 } from "express";
 import { z as z3 } from "zod";
 
 // src/server/services/paymentService.ts
-import crypto10 from "node:crypto";
-var SANDBOX_WEBHOOK_SECRET = crypto10.randomBytes(24).toString("hex");
+import crypto12 from "node:crypto";
+var SANDBOX_WEBHOOK_SECRET = crypto12.randomBytes(24).toString("hex");
 function getWebhookSecret(provider) {
   if (provider === "FLUTTERWAVE") {
     return process.env.FLW_WEBHOOK_HASH?.trim() || SANDBOX_WEBHOOK_SECRET;
@@ -4468,7 +5276,7 @@ async function initializeOrderPayment(customer, orderId, overrideProvider) {
   if (order.payment_status === "PAID") throw new ConflictError("Order is already paid.");
   const provider = overrideProvider || order.payment_provider;
   const isRetryAfterFailure = order.payment_status === "FAILED" || order.status === "PAYMENT_FAILED" || provider !== order.payment_provider;
-  const paymentReference = isRetryAfterFailure ? `${provider === "FLUTTERWAVE" ? "FLW" : "PSK"}-NIT-${crypto10.randomInt(1e5, 999999)}` : order.payment_reference;
+  const paymentReference = isRetryAfterFailure ? `${provider === "FLUTTERWAVE" ? "FLW" : "PSK"}-NIT-${crypto12.randomInt(1e5, 999999)}` : order.payment_reference;
   const restoredStatus = order.status === "PAYMENT_FAILED" ? order.requires_prescription_validation === 1 ? "AWAITING_PRESCRIPTION_VERIFICATION" : order.requires_pharmacist_confirmation === 1 ? "AWAITING_PHARMACY_CONFIRMATION" : "PENDING" : order.status;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   db.prepare(
@@ -4557,7 +5365,7 @@ async function initializeOrderPayment(customer, orderId, overrideProvider) {
     } catch {
     }
   }
-  const sandboxSig = crypto10.createHmac("sha256", getWebhookSecret(provider)).update(`${paymentReference}:${order.total_kobo}`).digest("hex");
+  const sandboxSig = crypto12.createHmac("sha256", getWebhookSecret(provider)).update(`${paymentReference}:${order.total_kobo}`).digest("hex");
   return {
     provider,
     reference: paymentReference,
@@ -4594,7 +5402,7 @@ async function initializeUssdBankCharge(params) {
   if (order.payment_status === "PAID") {
     throw new ConflictError("Order is already paid.");
   }
-  const paymentReference = order.payment_provider === "FLUTTERWAVE" && order.payment_status !== "FAILED" ? order.payment_reference : `FLW-NIT-${crypto10.randomInt(1e5, 999999)}`;
+  const paymentReference = order.payment_provider === "FLUTTERWAVE" && order.payment_status !== "FAILED" ? order.payment_reference : `FLW-NIT-${crypto12.randomInt(1e5, 999999)}`;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   db.prepare(
     `UPDATE orders
@@ -4689,7 +5497,7 @@ async function initializeUssdBankCharge(params) {
       };
     }
   }
-  const sandboxSig = crypto10.createHmac("sha256", getWebhookSecret("FLUTTERWAVE")).update(`${paymentReference}:${order.total_kobo}`).digest("hex");
+  const sandboxSig = crypto12.createHmac("sha256", getWebhookSecret("FLUTTERWAVE")).update(`${paymentReference}:${order.total_kobo}`).digest("hex");
   const nairaTotal = `N${Math.round(order.total_kobo / 100).toLocaleString("en-NG")}`;
   return {
     provider: "FLUTTERWAVE",
@@ -4706,10 +5514,10 @@ async function initializeUssdBankCharge(params) {
 }
 function verifyAndProcessPaymentWebhook(params) {
   const secret = getWebhookSecret(params.provider);
-  const expectedSandboxHmac = crypto10.createHmac("sha256", secret).update(`${params.reference}:${params.amountKobo}`).digest("hex");
+  const expectedSandboxHmac = crypto12.createHmac("sha256", secret).update(`${params.reference}:${params.amountKobo}`).digest("hex");
   const sig = params.signatureHeader?.trim() || "";
   const isLiveFlwMatch = params.provider === "FLUTTERWAVE" && sig === secret;
-  const isLivePaystackMatch = params.provider === "PAYSTACK" && Boolean(params.rawBody) && sig === crypto10.createHmac("sha512", secret).update(params.rawBody).digest("hex");
+  const isLivePaystackMatch = params.provider === "PAYSTACK" && Boolean(params.rawBody) && sig === crypto12.createHmac("sha512", secret).update(params.rawBody).digest("hex");
   const isSandboxMatch = sig === expectedSandboxHmac;
   if (!isLiveFlwMatch && !isLivePaystackMatch && !isSandboxMatch) {
     throw new UnauthorizedError("Invalid payment webhook signature.");
@@ -4735,7 +5543,7 @@ function verifyAndProcessPaymentWebhook(params) {
       `INSERT INTO payment_webhook_events (id, provider, event_id, reference, payload_json, verified, processed_at)
        VALUES (?, ?, ?, ?, ?, 1, ?)`
     ).run(
-      crypto10.randomUUID(),
+      crypto12.randomUUID(),
       params.provider,
       params.eventId,
       params.reference,
@@ -4755,7 +5563,7 @@ function verifyAndProcessPaymentWebhook(params) {
       db.prepare(
         "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?)"
       ).run(
-        crypto10.randomUUID(),
+        crypto12.randomUUID(),
         order.id,
         order.status,
         `Payment verified by ${params.provider} webhook (${params.gatewayTransactionId}).`,
@@ -4807,7 +5615,7 @@ function refundOrderPayment(actor, orderId, reason) {
     db.prepare(
       "INSERT INTO audit_logs (id, actor_id, actor_email, actor_role, action, entity_type, entity_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ).run(
-      crypto10.randomUUID(),
+      crypto12.randomUUID(),
       actor.id,
       actor.email,
       actor.role,
@@ -4873,11 +5681,11 @@ paymentRouter.post("/webhook", paymentLimiter, (req, res, next) => {
 });
 
 // src/server/routes/merchantRoutes.ts
-import { Router as Router6 } from "express";
+import express, { Router as Router6 } from "express";
 import { z as z4 } from "zod";
 
 // src/server/services/merchantService.ts
-import crypto11 from "node:crypto";
+import crypto13 from "node:crypto";
 function getMerchantBusiness(organisationId) {
   const db = getDb();
   const row = db.prepare("SELECT id FROM businesses WHERE organisation_id = ? LIMIT 1").get(organisationId);
@@ -4895,10 +5703,12 @@ function getMerchantBusiness(organisationId) {
               COALESCE(SUM(CASE WHEN payment_status = 'PAID' THEN subtotal_kobo ELSE 0 END), 0) as revenue
        FROM orders WHERE business_id = ?`
   ).get(row.id);
+  const verification = getMerchantVerificationWorkspace(organisationId);
   return {
     business: details.business,
     pharmacyProducts: details.pharmacyProducts,
     menuItems: details.menuItems,
+    verification,
     analytics: {
       totalEnquiries: enqStats.total,
       confirmedEnquiries: enqStats.confirmed ?? 0,
@@ -4936,7 +5746,7 @@ function updateMerchantBusinessHours(organisationId, hours) {
          is_closed = excluded.is_closed`
     );
     for (const h of hours) {
-      upsert.run(crypto11.randomUUID(), biz.id, h.dayOfWeek, h.openTime, h.closeTime, h.isClosed ? 1 : 0);
+      upsert.run(crypto13.randomUUID(), biz.id, h.dayOfWeek, h.openTime, h.closeTime, h.isClosed ? 1 : 0);
     }
     db.prepare("UPDATE businesses SET hours_verified = 1, updated_at = ? WHERE id = ?").run(
       (/* @__PURE__ */ new Date()).toISOString(),
@@ -4954,7 +5764,7 @@ function upsertMerchantPharmacyProduct(organisationId, input) {
     if (biz.type !== "PHARMACY") {
       throw new ForbiddenError("Only pharmacy accounts may manage pharmaceutical catalogue entries.");
     }
-    const id = crypto11.randomUUID();
+    const id = crypto13.randomUUID();
     const priceKobo = typeof input.indicativePriceNaira === "number" ? Math.round(input.indicativePriceNaira * 100) : null;
     const confirmedAt = input.availabilityConfidence === "PROVIDER_CONFIRMED" || input.availabilityConfidence === "UNAVAILABLE" ? nowIso : null;
     const stockQty = typeof input.stockQuantity === "number" ? Math.max(0, input.stockQuantity) : 10;
@@ -5026,7 +5836,7 @@ function createMerchantMenuItem(organisationId, input) {
     if (biz.type === "PHARMACY") {
       throw new ForbiddenError("Pharmacies manage items through the pharmaceutical catalogue rather than food menus.");
     }
-    const id = crypto11.randomUUID();
+    const id = crypto13.randomUUID();
     const priceKobo = Math.round(input.priceNaira * 100);
     db.prepare(
       `INSERT INTO menu_items (
@@ -5083,6 +5893,11 @@ function toggleMenuItemAvailability(organisationId, menuItemId, isAvailable) {
 
 // src/server/routes/merchantRoutes.ts
 var merchantRouter = Router6();
+var verificationWriteLimiter = rateLimit({
+  keyPrefix: "merchant-verify",
+  windowMs: 6e4,
+  maxRequests: 25
+});
 merchantRouter.get("/workspace", (req, res, next) => {
   try {
     const { organisationId } = requireMerchantTenant(req);
@@ -5090,6 +5905,70 @@ merchantRouter.get("/workspace", (req, res, next) => {
     const enquiries = listMerchantEnquiries(organisationId);
     const orders = listMerchantOrders(organisationId);
     res.json({ ...workspace, enquiries, orders });
+  } catch (err) {
+    next(err);
+  }
+});
+merchantRouter.get("/verification", (req, res, next) => {
+  try {
+    const { organisationId } = requireMerchantTenant(req);
+    res.json(getMerchantVerificationWorkspace(organisationId));
+  } catch (err) {
+    next(err);
+  }
+});
+merchantRouter.post(
+  "/verification/photos",
+  verificationWriteLimiter,
+  express.raw({
+    type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"],
+    limit: MAX_VERIFICATION_IMAGE_BYTES + 1024
+  }),
+  (req, res, next) => {
+    try {
+      const { user, organisationId } = requireMerchantTenant(req);
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        throw new AppError(
+          400,
+          "INVALID_IMAGE_UPLOAD",
+          "Upload a valid JPEG, PNG, or WebP photograph (up to 5 MB)."
+        );
+      }
+      const rawName = req.headers["x-filename"];
+      const filename = typeof rawName === "string" && rawName.trim() ? decodeURIComponent(rawName.trim()) : "premises.jpg";
+      const photo = uploadBusinessVerificationPhoto({
+        organisationId,
+        userId: user.id,
+        buffer: req.body,
+        declaredMimeType: typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : void 0,
+        originalFilename: filename
+      });
+      res.status(201).json({ photo });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+merchantRouter.delete("/verification/photos/:id", verificationWriteLimiter, (req, res, next) => {
+  try {
+    const { organisationId } = requireMerchantTenant(req);
+    removeBusinessVerificationPhoto(organisationId, String(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+merchantRouter.post("/verification", verificationWriteLimiter, (req, res, next) => {
+  try {
+    const { user, organisationId } = requireMerchantTenant(req);
+    const input = submitBusinessVerificationSchema.parse(req.body);
+    const verification = submitBusinessVerification({
+      organisationId,
+      userId: user.id,
+      input
+    });
+    const workspace = getMerchantBusiness(organisationId);
+    res.status(200).json({ verification, business: workspace.business });
   } catch (err) {
     next(err);
   }
@@ -5250,14 +6129,14 @@ import { Router as Router7 } from "express";
 import { z as z5 } from "zod";
 
 // src/server/services/adminService.ts
-import crypto12 from "node:crypto";
+import crypto14 from "node:crypto";
 function recordAuditLog(params) {
   const db = getDb();
   db.prepare(
     `INSERT INTO audit_logs (id, actor_id, actor_email, actor_role, action, entity_type, entity_id, details, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    crypto12.randomUUID(),
+    crypto14.randomUUID(),
     params.actor.id,
     params.actor.email,
     params.actor.role,
@@ -5331,9 +6210,14 @@ function getAdminDashboardOverview() {
     createdAt: String(a.created_at)
   }));
   const configurations = db.prepare("SELECT * FROM system_configurations ORDER BY key ASC").all();
+  const verificationsByBusinessId = {};
+  for (const b of businesses) {
+    verificationsByBusinessId[b.id] = getLatestVerificationForBusiness(b.id);
+  }
   return {
     users,
     businesses,
+    verificationsByBusinessId,
     pharmacyProducts,
     enquiries,
     orders,
@@ -5375,29 +6259,69 @@ function classifyPharmacyProduct(admin, productId, input) {
 }
 function verifyOrSuspendBusiness(admin, businessId, input) {
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  withTransaction((db) => {
-    const biz = db.prepare("SELECT id, name, pcn_license_ref, superintendent_pharmacist FROM businesses WHERE id = ? LIMIT 1").get(businessId);
+  const outcome = withTransaction((db2) => {
+    const biz = db2.prepare(
+      `SELECT id, organisation_id, name, type, area, address, phone, verification_status, pcn_license_ref, superintendent_pharmacist
+         FROM businesses WHERE id = ? LIMIT 1`
+    ).get(businessId);
     if (!biz) throw new NotFoundError("Business not found.");
-    db.prepare(
+    if (biz.verification_status === input.verificationStatus && (input.verificationStatus === "VERIFIED" || input.verificationStatus === "REJECTED" || input.verificationStatus === "RESUBMISSION_REQUIRED" || input.verificationStatus === "SUSPENDED")) {
+      throw new ConflictError(
+        `Business is already marked ${input.verificationStatus.toLowerCase().replace(/_/g, " ")}.`
+      );
+    }
+    db2.prepare(
       "UPDATE businesses SET verification_status = ?, hours_verified = ?, updated_at = ? WHERE id = ?"
     ).run(input.verificationStatus, input.hoursVerified ? 1 : 0, nowIso, businessId);
-    db.prepare(
-      `INSERT INTO business_verifications (
-        id, business_id, submitted_license_ref, submitted_pharmacist_name,
-        reviewer_id, decision_status, review_note, reviewed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto12.randomUUID(),
-      businessId,
-      biz.pcn_license_ref || "",
-      biz.superintendent_pharmacist || "",
-      admin.id,
-      input.verificationStatus,
-      input.reviewNote,
-      nowIso
-    );
-    rebuildSearchIndex(db);
+    const pendingRow = db2.prepare(
+      `SELECT id FROM business_verifications
+         WHERE business_id = ? AND decision_status IN ('PENDING', 'PENDING_REVIEW')
+         ORDER BY submitted_at DESC, rowid DESC
+         LIMIT 1`
+    ).get(businessId);
+    if (pendingRow) {
+      db2.prepare(
+        `UPDATE business_verifications
+         SET reviewer_id = ?, decision_status = ?, review_note = ?, reviewed_at = ?
+         WHERE id = ?`
+      ).run(admin.id, input.verificationStatus, input.reviewNote, nowIso, pendingRow.id);
+    } else {
+      db2.prepare(
+        `INSERT INTO business_verifications (
+          id, business_id, submitted_business_name, submitted_category, submitted_address, submitted_area, submitted_phone,
+          submitted_license_ref, submitted_pharmacist_name, submitted_by, submitted_at,
+          reviewer_id, decision_status, review_note, reviewed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`
+      ).run(
+        crypto14.randomUUID(),
+        businessId,
+        biz.name,
+        biz.type,
+        biz.address,
+        biz.area,
+        biz.phone,
+        biz.pcn_license_ref || "",
+        biz.superintendent_pharmacist || "",
+        admin.id,
+        input.verificationStatus,
+        input.reviewNote,
+        nowIso
+      );
+    }
+    rebuildSearchIndex(db2);
+    return biz;
   });
+  const db = getDb();
+  const members = db.prepare("SELECT user_id FROM organisation_memberships WHERE organisation_id = ?").all(outcome.organisation_id);
+  const statusHeadline = input.verificationStatus === "VERIFIED" ? "Business verified & live in discovery" : input.verificationStatus === "RESUBMISSION_REQUIRED" ? "Additional information requested" : input.verificationStatus === "REJECTED" ? "Verification declined" : input.verificationStatus === "SUSPENDED" ? "Business listing suspended" : "Verification status updated";
+  for (const m of members) {
+    createNotificationSafe({
+      userId: m.user_id,
+      title: statusHeadline,
+      message: `${outcome.name}: ${input.reviewNote}`,
+      category: "SYSTEM"
+    });
+  }
   recordAuditLog({
     actor: admin,
     action: `BUSINESS_${input.verificationStatus}`,
@@ -5410,6 +6334,9 @@ function toggleUserSuspension(admin, userId, suspended) {
   const db = getDb();
   const res = db.prepare("UPDATE users SET is_suspended = ?, updated_at = ? WHERE id = ?").run(suspended ? 1 : 0, (/* @__PURE__ */ new Date()).toISOString(), userId);
   if (res.changes === 0) throw new NotFoundError("User not found.");
+  if (suspended) {
+    revokeAllUserSessions(userId);
+  }
   recordAuditLog({
     actor: admin,
     action: suspended ? "USER_SUSPENDED" : "USER_RESTORED",
@@ -5561,7 +6488,7 @@ ${urls.map(
 import { Router as Router9 } from "express";
 
 // src/server/services/purchaseIntentService.ts
-import crypto13 from "node:crypto";
+import crypto15 from "node:crypto";
 var INTENT_TTL_MS = 30 * 60 * 1e3;
 function createPurchaseIntent(input, authUser) {
   const db = getDb();
@@ -5587,7 +6514,7 @@ function createPurchaseIntent(input, authUser) {
     items: input.items,
     enquiry: input.enquiry
   };
-  const id = crypto13.randomUUID();
+  const id = crypto15.randomUUID();
   const now = /* @__PURE__ */ new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + INTENT_TTL_MS).toISOString();
@@ -5936,10 +6863,10 @@ purchaseIntentRouter.post("/:id/refresh", intentLimiter, (req, res, next) => {
 });
 
 // src/server/routes/ussdRoutes.ts
-import express, { Router as Router10 } from "express";
+import express2, { Router as Router10 } from "express";
 
 // src/server/services/ussd/africasTalkingAdapter.ts
-import crypto14 from "node:crypto";
+import crypto16 from "node:crypto";
 function normalizeNigerianPhone(raw) {
   const digits = raw.replace(/[^\d]/g, "");
   if (!digits || digits.length < 10 || digits.length > 15) {
@@ -5964,7 +6891,7 @@ function timingSafeMatch(expected, actual) {
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(actual, "utf8");
   if (a.length !== b.length) return false;
-  return crypto14.timingSafeEqual(a, b);
+  return crypto16.timingSafeEqual(a, b);
 }
 function verifyAfricasTalkingRequest(req, serviceCode) {
   const allowedServiceCode = process.env.USSD_SERVICE_CODE?.trim();
@@ -6025,7 +6952,7 @@ function formatAfricasTalkingResponse(action, message) {
 }
 
 // src/server/services/ussd/ussdSessionManager.ts
-import crypto15 from "node:crypto";
+import crypto17 from "node:crypto";
 var USSD_SESSION_TTL_MS = 5 * 60 * 1e3;
 function parseSessionContext(rawJson) {
   try {
@@ -6049,7 +6976,7 @@ function recordUssdCallbackResponse(db, provider, providerSessionId, inputSeq, r
       id, provider, provider_session_id, input_seq, raw_text, response_text, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    crypto15.randomUUID(),
+    crypto17.randomUUID(),
     provider,
     providerSessionId,
     inputSeq,
@@ -6065,7 +6992,7 @@ function createUssdSession(db, params) {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const expiresAtIso = new Date(now + USSD_SESSION_TTL_MS).toISOString();
-  const id = crypto15.randomUUID();
+  const id = crypto17.randomUUID();
   db.prepare(
     `INSERT INTO ussd_sessions (
       id, provider, provider_session_id, phone_number, service_code,
@@ -6160,7 +7087,7 @@ function findOrCreateUssdCustomer(db, normalizedPhone, preferredArea = "Oke-Fia"
     };
   }
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const userId = crypto15.randomUUID();
+  const userId = crypto17.randomUUID();
   const displayName = `USSD Customer ${normalizedPhone.slice(-4)}`;
   db.prepare(
     `INSERT INTO users (
@@ -7135,7 +8062,7 @@ Total: ${formatNairaShort(ord.totalKobo)}`;
 // src/server/routes/ussdRoutes.ts
 var ussdRouter = Router10();
 var ussdLimiter = rateLimit({ keyPrefix: "ussd", windowMs: 6e4, maxRequests: 120 });
-ussdRouter.use(express.urlencoded({ extended: false, limit: "64kb" }));
+ussdRouter.use(express2.urlencoded({ extended: false, limit: "64kb" }));
 ussdRouter.post("/callback", ussdLimiter, async (req, res) => {
   try {
     const body = req.body || {};
@@ -7177,10 +8104,10 @@ if (process.env.NODE_ENV !== "production") {
 
 // src/server/app.ts
 function createApiApp() {
-  const app = express2();
+  const app = express3();
   app.set("trust proxy", 1);
   app.use(
-    express2.json({
+    express3.json({
       limit: "1mb",
       verify: (req, _res, buf) => {
         req.rawBody = buf.toString("utf8");
@@ -7203,8 +8130,19 @@ function createApiApp() {
   app.use("/api/admin", adminRouter);
   app.use("/api/purchase-intents", purchaseIntentRouter);
   app.use("/api/ussd", ussdRouter);
+  app.get("/api/verification-photos/:id", requireAuth, (req, res, next) => {
+    try {
+      const file = getAuthorizedVerificationPhoto(req.authUser, String(req.params.id));
+      res.setHeader("Content-Type", file.mimeType);
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("Content-Disposition", `inline; filename="${file.filename.replace(/"/g, "")}"`);
+      res.send(file.buffer);
+    } catch (err) {
+      next(err);
+    }
+  });
   app.get("/manifest.webmanifest", (_req, res) => {
-    res.sendFile(path2.resolve(process.cwd(), "public/manifest.webmanifest"));
+    res.sendFile(path4.resolve(process.cwd(), "public/manifest.webmanifest"));
   });
   app.use(errorHandler);
   return app;
