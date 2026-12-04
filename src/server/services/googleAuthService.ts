@@ -128,6 +128,9 @@ export function getGoogleRedirectUri(req: Request): string {
     try {
       const parsed = new URL(explicitRedirect);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        if (!parsed.pathname || parsed.pathname === '/') {
+          return `${parsed.origin}/api/auth/google/callback`;
+        }
         return parsed.toString();
       }
     } catch {
