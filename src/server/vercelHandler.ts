@@ -1,9 +1,9 @@
 import 'dotenv/config';
 import type { Request, Response } from 'express';
-import { getDb } from '../src/server/db/client';
-import { runMigrations } from '../src/server/db/migrations';
-import { seedInitialData } from '../src/server/db/seed';
-import { createApiApp } from '../src/server/app';
+import { getDb } from './db/client';
+import { runMigrations } from './db/migrations';
+import { seedInitialData } from './db/seed';
+import { createApiApp } from './app';
 
 type ApiApp = ReturnType<typeof createApiApp>;
 
