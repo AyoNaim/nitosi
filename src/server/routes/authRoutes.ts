@@ -309,7 +309,7 @@ authRouter.get(
 const adminClaimOrLoginSchema = z.object({
   email: z.string().trim().email(),
   fullName: z.string().trim().min(2).max(100).optional(),
-  password: z.string().min(8).max(128),
+  password: z.string().min(1).max(128),
 });
 
 authRouter.post(
@@ -320,7 +320,6 @@ authRouter.post(
     const input = adminClaimOrLoginSchema.parse(req.body);
     const normalizedEmail = input.email.toLowerCase();
     const envPasscode = process.env.NITOSI_ADMIN_PASSCODE?.trim();
-    const db = getDb();
 
     if (envPasscode) {
       const passBuf = Buffer.from(input.password, 'utf8');
@@ -339,23 +338,38 @@ authRouter.post(
         throw new UnauthorizedError('Invalid operations passcode.');
       }
 
-      let adminRow = await db.queryOne<{ id: string }>(
-        "SELECT id FROM users WHERE role = 'ADMIN' AND LOWER(email) = LOWER($1) LIMIT 1",
-        [normalizedEmail],
-      );
+      const adminId = await withTransaction(async (tx) => {
+        const existingByEmail = await tx.queryOne<{ id: string; role: string; is_suspended: boolean | number }>(
+          'SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+          [normalizedEmail],
+        );
 
-      if (!adminRow) {
+        if (existingByEmail) {
+          if (existingByEmail.role !== 'ADMIN') {
+            throw new ConflictError(
+              'This email is already registered as a customer or business account. Use a dedicated operations email not already registered as a customer or merchant.',
+            );
+          }
+          if (toBool(existingByEmail.is_suspended)) {
+            throw new ForbiddenError('This administrator account has been suspended by Nítòsí Operations.');
+          }
+          return existingByEmail.id;
+        }
+
         const id = crypto.randomUUID();
         const nowIso = new Date().toISOString();
-        await db.execute(
+        await tx.execute(
           `INSERT INTO users (id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at)
            VALUES ($1, $2, $3, $4, '+234 800 000 0000', 'ADMIN', 'Oke-Fia', '', $5, $6)`,
           [id, normalizedEmail, hashPassword(input.password), input.fullName || 'Nítòsí Operations Lead', nowIso, nowIso],
         );
-        adminRow = { id };
-      }
+        return id;
+      });
 
-      const user = (await loadAuthUserById(adminRow.id))!;
+      const user = await loadAuthUserById(adminId);
+      if (!user) {
+        throw new ForbiddenError('This administrator account is suspended or unavailable.');
+      }
       const token = await signAuthToken(user.id, user.role);
       setSessionCookie(req, res, token);
       await recordAuditLogSafe({
@@ -371,20 +385,34 @@ authRouter.post(
       return;
     }
 
-    const userId = await withTransaction(async (tx) => {
-      const existingAdmin = await tx.queryOne<{ id: string; email: string; password_hash: string | null }>(
-        "SELECT id, email, password_hash FROM users WHERE role = 'ADMIN' LIMIT 1",
-      );
+    if (input.password.length < 8) {
+      throw new UnauthorizedError('Password must be at least 8 characters.');
+    }
 
-      if (existingAdmin) {
-        if (
-          existingAdmin.email.toLowerCase() !== normalizedEmail ||
-          !existingAdmin.password_hash ||
-          !verifyPassword(input.password, existingAdmin.password_hash)
-        ) {
+    const userId = await withTransaction(async (tx) => {
+      const adminCountRow = await tx.queryOne<{ c: number | string }>(
+        "SELECT COUNT(*)::int AS c FROM users WHERE role = 'ADMIN'",
+      );
+      const hasAnyAdmin = toInt(adminCountRow?.c ?? 0) > 0;
+
+      if (hasAnyAdmin) {
+        const matchedAdmin = await tx.queryOne<{
+          id: string;
+          email: string;
+          password_hash: string | null;
+          is_suspended: boolean | number;
+        }>(
+          "SELECT id, email, password_hash, is_suspended FROM users WHERE role = 'ADMIN' AND LOWER(email) = LOWER($1) LIMIT 1",
+          [normalizedEmail],
+        );
+
+        if (!matchedAdmin || !matchedAdmin.password_hash || !verifyPassword(input.password, matchedAdmin.password_hash)) {
           throw new UnauthorizedError('Operations console already claimed. Sign in with the claimed administrator credentials.');
         }
-        return existingAdmin.id;
+        if (toBool(matchedAdmin.is_suspended)) {
+          throw new ForbiddenError('This administrator account has been suspended by Nítòsí Operations.');
+        }
+        return matchedAdmin.id;
       }
 
       const emailConflict = await tx.queryOne<{ id: string }>(
@@ -412,7 +440,10 @@ authRouter.post(
       return id;
     });
 
-    const user = (await loadAuthUserById(userId))!;
+    const user = await loadAuthUserById(userId);
+    if (!user) {
+      throw new ForbiddenError('This administrator account is suspended or unavailable.');
+    }
     const token = await signAuthToken(user.id, user.role);
     setSessionCookie(req, res, token);
     await recordAuditLogSafe({

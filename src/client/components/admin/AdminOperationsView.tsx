@@ -101,7 +101,13 @@ export function AdminOperationsView() {
     queryFn: () => apiFetch<{ hasClaimedAdmin: boolean; passcodeConfigured: boolean }>('/api/auth/admin/status'),
   });
 
-  const { data: overview, isLoading } = useQuery({
+  const {
+    data: overview,
+    isLoading,
+    isError: isOverviewError,
+    error: overviewError,
+    refetch: refetchOverview,
+  } = useQuery({
     queryKey: ['admin-overview', user?.id],
     enabled: Boolean(isAdmin),
     queryFn: () => apiFetch<AdminOverviewPayload>('/api/admin/overview'),
@@ -298,7 +304,7 @@ export function AdminOperationsView() {
             {needsFirstRunClaim
               ? 'No operations administrator has been claimed yet. Set up the primary operations account below; once claimed, public admin registration locks permanently.'
               : adminStatus?.passcodeConfigured
-                ? 'NITOSI_ADMIN_PASSCODE is configured on the server. Enter your administrator email and the configured passcode.'
+                ? 'NITOSI_ADMIN_PASSCODE is configured on the server. Enter a dedicated operations email (not registered as a customer or business) and the configured passcode.'
                 : 'Sign in with the claimed Nítòsí Operations administrator credentials.'}
           </p>
 
@@ -346,7 +352,7 @@ export function AdminOperationsView() {
               <input
                 type="password"
                 required
-                minLength={8}
+                minLength={adminStatus?.passcodeConfigured ? 1 : 8}
                 value={adminPassword}
                 onChange={(e) => setAdminPassword(e.target.value)}
                 className="w-full border border-[#22221F]/25 bg-[#EDE9DF] px-3 py-2 text-sm"
@@ -360,6 +366,26 @@ export function AdminOperationsView() {
               {needsFirstRunClaim ? 'Claim & Open Operations Console' : 'Sign In to Operations'}
             </button>
           </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (isOverviewError) {
+    return (
+      <div className="mx-auto max-w-md px-5 py-16 sm:px-8">
+        <div className="border border-[#7A2E2E]/30 bg-[#F5F2EA] p-6 space-y-4">
+          <h2 className="font-editorial text-2xl text-[#22221F]">Unable to load Operations Console</h2>
+          <p className="text-xs text-[#7A2E2E]">
+            {overviewError instanceof ApiClientError ? overviewError.message : 'Please try loading the dashboard again.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void refetchOverview()}
+            className="bg-[#22221F] px-4 py-2 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] cursor-pointer"
+          >
+            Retry
+          </button>
         </div>
       </div>
     );

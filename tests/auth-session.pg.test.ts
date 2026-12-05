@@ -284,4 +284,62 @@ describe('Session Authentication, Secret Validation & Multi-Instance Continuity 
     expect(recovered.status).toBe(200);
     expect(recovered.data.authenticated).toBe(true);
   });
+
+  it('13. Admin passcode sign-in rejects non-admin email collisions with 409 CONFLICT instead of 500 INTERNAL_ERROR and succeeds for dedicated ops email', async () => {
+    const prevPasscode = process.env.NITOSI_ADMIN_PASSCODE;
+    process.env.NITOSI_ADMIN_PASSCODE = 'NitosiOpsPass2026!';
+    try {
+      const wrongPass = await reqJsonOn<{ error: { code: string } }>(baseUrlA, '/api/auth/admin/claim', {
+        method: 'POST',
+        body: { email: 'ops.verify@nitosi.ng', password: 'WrongPassword123' },
+      });
+      expect(wrongPass.status).toBe(401);
+      expect(wrongPass.data.error.code).toBe('UNAUTHORIZED');
+
+      const conflictRes = await reqJsonOn<{ error: { code: string; message: string } }>(
+        baseUrlA,
+        '/api/auth/admin/claim',
+        {
+          method: 'POST',
+          body: { email: 'ada.customer@nitosi.ng', password: 'NitosiOpsPass2026!' },
+        },
+      );
+      expect(conflictRes.status).toBe(409);
+      expect(conflictRes.data.error.code).toBe('CONFLICT');
+
+      const firstSignIn = await reqJsonOn<{ token: string; user: { id: string; role: string; email: string } }>(
+        baseUrlA,
+        '/api/auth/admin/claim',
+        {
+          method: 'POST',
+          body: { email: 'ops.verify@nitosi.ng', password: 'NitosiOpsPass2026!' },
+        },
+      );
+      expect(firstSignIn.status).toBe(200);
+      expect(firstSignIn.data.user.role).toBe('ADMIN');
+      expect(firstSignIn.data.token).toBeTruthy();
+
+      const repeatSignIn = await reqJsonOn<{ token: string; user: { id: string; role: string } }>(
+        baseUrlB,
+        '/api/auth/admin/claim',
+        {
+          method: 'POST',
+          body: { email: 'ops.verify@nitosi.ng', password: 'NitosiOpsPass2026!' },
+        },
+      );
+      expect(repeatSignIn.status).toBe(200);
+      expect(repeatSignIn.data.user.id).toBe(firstSignIn.data.user.id);
+
+      const overviewRes = await reqJsonOn<{ users: unknown[]; businesses: unknown[] }>(
+        baseUrlB,
+        '/api/admin/overview',
+        { token: repeatSignIn.data.token },
+      );
+      expect(overviewRes.status).toBe(200);
+      expect(Array.isArray(overviewRes.data.users)).toBe(true);
+    } finally {
+      if (prevPasscode === undefined) delete process.env.NITOSI_ADMIN_PASSCODE;
+      else process.env.NITOSI_ADMIN_PASSCODE = prevPasscode;
+    }
+  });
 });

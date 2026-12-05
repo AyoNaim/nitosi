@@ -604,23 +604,42 @@ export async function runMigrations(executor?: DbExecutor): Promise<{ applied: s
   const applied: string[] = [];
   const skipped: string[] = [];
 
-  // Advisory lock prevents concurrent serverless cold starts from racing on schema DDL
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const preCheckRes = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
+  const preCheckSet = new Set(preCheckRes.rows.map((r) => r.id));
+  if (MIGRATIONS.every((m) => preCheckSet.has(m.id))) {
+    return {
+      applied: [],
+      skipped: MIGRATIONS.map((m) => m.id),
+    };
+  }
+
+  // Try advisory lock with bounded wait so concurrent cold starts serialize without hanging permanently
   let lockAcquired = false;
-  try {
-    await db.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
-    lockAcquired = true;
-  } catch {
-    // Embedded/test executors that do not support session advisory locks safely execute sequentially
+  for (let attempt = 0; attempt < 15; attempt++) {
+    try {
+      const lockRes = await db.queryOne<{ acquired: boolean }>(
+        'SELECT pg_try_advisory_lock($1) AS acquired',
+        [MIGRATION_ADVISORY_LOCK_KEY],
+      );
+      if (lockRes?.acquired) {
+        lockAcquired = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    } catch {
+      // Embedded/test executors that do not support session advisory locks safely execute sequentially
+      break;
+    }
   }
 
   try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        id TEXT PRIMARY KEY,
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-
     const appliedRes = await db.query<{ id: string }>('SELECT id FROM schema_migrations');
     const appliedSet = new Set(appliedRes.rows.map((r) => r.id));
 

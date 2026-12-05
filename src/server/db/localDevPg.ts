@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
@@ -26,20 +27,67 @@ function sanitizeParams(params: unknown[] = []): unknown[] {
   return params.map((p) => (Buffer.isBuffer(p) ? new Uint8Array(p) : p));
 }
 
+function ensureWritablePGliteDir(dirPath: string): boolean {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    const probe = path.join(dirPath, `.write-probe-${process.pid}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+
+    const pgVersion = path.join(dirPath, 'PG_VERSION');
+    if (fs.existsSync(pgVersion)) {
+      fs.accessSync(pgVersion, fs.constants.R_OK | fs.constants.W_OK);
+    }
+    const baseDir = path.join(dirPath, 'base');
+    if (fs.existsSync(baseDir)) {
+      fs.accessSync(baseDir, fs.constants.R_OK | fs.constants.W_OK);
+    }
+
+    const pidFile = path.join(dirPath, 'postmaster.pid');
+    if (fs.existsSync(pidFile)) {
+      fs.unlinkSync(pidFile);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Local development-only PostgreSQL executor powered by PGlite when DATABASE_URL
  * is not provided. Never imported or used by Vercel serverless handlers or production builds.
  */
 export async function createLocalDevPgExecutor(dataDirPath?: string): Promise<DbExecutor> {
-  const resolvedDir = dataDirPath ? path.resolve(dataDirPath) : undefined;
-  if (resolvedDir) {
-    fs.mkdirSync(resolvedDir, { recursive: true });
+  const candidates: (string | undefined)[] = [];
+  if (dataDirPath) {
+    candidates.push(path.resolve(dataDirPath));
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'dev';
+    candidates.push(path.join(os.tmpdir(), `nitosi-pglite-${uid}`));
   }
 
-  const pglite = await PGlite.create({
-    dataDir: resolvedDir,
-    extensions: { pg_trgm },
-  });
+  let chosenDir: string | undefined;
+  for (const candidate of candidates) {
+    if (candidate && ensureWritablePGliteDir(candidate)) {
+      chosenDir = candidate;
+      break;
+    }
+  }
+
+  let pglite: PGlite;
+  try {
+    pglite = await PGlite.create({
+      dataDir: chosenDir,
+      extensions: { pg_trgm },
+    });
+  } catch (err) {
+    if (!chosenDir) {
+      throw err;
+    }
+    console.warn(`[Nitosi Dev] PGlite directory ${chosenDir} unavailable, falling back to in-memory PGlite:`, err);
+    pglite = await PGlite.create({
+      extensions: { pg_trgm },
+    });
+  }
 
   let txQueue: Promise<void> = Promise.resolve();
   let insideTx = false;

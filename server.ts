@@ -60,7 +60,8 @@ async function bootstrap() {
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
+  const isCloudRunNginxProxy = Boolean(process.env.K_SERVICE) && process.env.PORT === '8080';
+  const port = isCloudRunNginxProxy ? 3000 : Number(process.env.NITOSI_PORT || process.env.PORT) || 3000;
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Nitosi server listening on http://0.0.0.0:${port}`);
   });

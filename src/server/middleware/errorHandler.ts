@@ -134,6 +134,18 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     return;
   }
 
+  if (err && typeof err === 'object' && (err as { code?: string }).code === '23505') {
+    res.locals.errorCode = 'CONFLICT';
+    res.status(409).json({
+      error: {
+        code: 'CONFLICT',
+        message: 'A record with this identifier or email already exists.',
+        requestId,
+      },
+    });
+    return;
+  }
+
   res.locals.errorCode = 'INTERNAL_ERROR';
   logObservedError(`${req.method} ${req.path}`, err, requestId);
   res.status(500).json({

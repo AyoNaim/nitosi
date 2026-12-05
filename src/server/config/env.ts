@@ -59,8 +59,30 @@ function isPlaceholder(value: string): boolean {
   return KNOWN_PLACEHOLDERS.has(value.trim().toLowerCase());
 }
 
+function sanitizeEnvScalar(raw: string | undefined): string {
+  let value = (raw ?? '').trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+export function sanitizePostgresUrlInput(rawUrl: string | undefined): string {
+  let value = sanitizeEnvScalar(rawUrl);
+  // Handle accidental copy-paste of .env assignment lines such as
+  // `DATABASE_URL="postgresql://..."` or `DIRECT_URL="postgresql://..."`
+  const keyPrefixMatch = value.match(/^[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$/);
+  if (keyPrefixMatch) {
+    value = sanitizeEnvScalar(keyPrefixMatch[1]);
+  }
+  return value;
+}
+
 export function validateSessionSecretValue(secret: string | undefined, strict: boolean): string | null {
-  const trimmed = secret?.trim() || '';
+  const trimmed = sanitizeEnvScalar(secret);
   if (!trimmed) {
     if (strict) {
       throw new EnvConfigurationError(
@@ -117,7 +139,7 @@ function isLocalhostPostgresUrl(rawUrl: string): boolean {
 }
 
 export function validatePostgresUrl(rawUrl: string | undefined, varName: string): string {
-  const trimmed = rawUrl?.trim() || '';
+  const trimmed = sanitizePostgresUrlInput(rawUrl);
   if (!trimmed) {
     throw new EnvConfigurationError(
       `Missing ${varName} environment variable. Provide a Supabase PostgreSQL connection string (postgresql://...).`,
@@ -186,7 +208,7 @@ export function getDatabaseConnectionConfig(overrideUrl?: string): DatabaseConne
 }
 
 export function getAppBaseUrl(): string | null {
-  const explicit = process.env.APP_URL?.trim();
+  const explicit = sanitizeEnvScalar(process.env.APP_URL);
   if (explicit && !isPlaceholder(explicit)) {
     return explicit.replace(/\/+$/, '');
   }
@@ -277,17 +299,19 @@ export function validateServerEnv(options?: { requireDatabase?: boolean }): Serv
   validateSessionSecretValue(process.env.SESSION_SECRET, isProdOrPreview);
 
   // 2. Validate DATABASE_URL (strictly mandatory in Vercel Preview & Production, or when explicitly required)
-  let hasDatabaseUrl = Boolean(process.env.DATABASE_URL?.trim());
+  let hasDatabaseUrl = Boolean(sanitizePostgresUrlInput(process.env.DATABASE_URL));
   if (requireDb || hasDatabaseUrl) {
-    validatePostgresUrl(process.env.DATABASE_URL, 'DATABASE_URL');
+    const cleanDbUrl = validatePostgresUrl(process.env.DATABASE_URL, 'DATABASE_URL');
+    process.env.DATABASE_URL = cleanDbUrl;
     hasDatabaseUrl = true;
   }
   if (process.env.DIRECT_DATABASE_URL?.trim()) {
-    validatePostgresUrl(process.env.DIRECT_DATABASE_URL, 'DIRECT_DATABASE_URL');
+    const cleanDirectUrl = validatePostgresUrl(process.env.DIRECT_DATABASE_URL, 'DIRECT_DATABASE_URL');
+    process.env.DIRECT_DATABASE_URL = cleanDirectUrl;
   }
 
   // 3. Validate APP_URL if explicitly provided
-  const rawAppUrl = process.env.APP_URL?.trim();
+  const rawAppUrl = sanitizeEnvScalar(process.env.APP_URL);
   if (rawAppUrl && !isPlaceholder(rawAppUrl)) {
     try {
       const parsed = new URL(rawAppUrl);
@@ -304,9 +328,9 @@ export function validateServerEnv(options?: { requireDatabase?: boolean }): Serv
   }
 
   // 4. Validate Google OAuth pairing and callback URI
-  const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
-  const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
-  const googleRedirectUri = process.env.GOOGLE_REDIRECT_URI?.trim() || '';
+  const googleClientId = sanitizeEnvScalar(process.env.GOOGLE_CLIENT_ID);
+  const googleClientSecret = sanitizeEnvScalar(process.env.GOOGLE_CLIENT_SECRET);
+  const googleRedirectUri = sanitizeEnvScalar(process.env.GOOGLE_REDIRECT_URI);
   if ((googleClientId && !googleClientSecret) || (!googleClientId && googleClientSecret)) {
     throw new EnvConfigurationError(
       'Incomplete Google OAuth configuration: both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together.',
