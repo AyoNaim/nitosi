@@ -1,6 +1,5 @@
 {
-  "name": "Nítòsí — Osogbo Neighbourhood Pharmacies & Local Commerce",
+  "name": "Nítòsí - Find what you need, get it with ease",
   "description": "Find what you need, close by. Verified pharmacy discovery, eligible healthcare ordering, availability enquiries, and curated local kitchens in Osogbo, Osun State.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": []
 }
