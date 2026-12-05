@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiFetch, ApiClientError } from '../../lib/api';
+import { exchangeGoogleHandoffOnce } from '../../lib/oauthClient';
 import { useAuthStore } from '../../stores/authStore';
 import { useIntentStore } from '../../stores/intentStore';
 import { useToastStore } from '../../stores/toastStore';
@@ -27,7 +28,7 @@ export function GoogleSignInButton({
   const [loading, setLoading] = useState(false);
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const setSession = useAuthStore((s) => s.setSession);
+  const authStatus = useAuthStore((s) => s.authStatus);
   const pendingMeta = useIntentStore((s) => s.pendingMeta);
   const pushToast = useToastStore((s) => s.pushToast);
 
@@ -54,13 +55,7 @@ export function GoogleSignInButton({
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       const origin = event.origin;
-      if (
-        origin !== window.location.origin &&
-        !origin.endsWith('.run.app') &&
-        !origin.endsWith('.vercel.app') &&
-        !origin.includes('localhost') &&
-        !origin.includes('127.0.0.1')
-      ) {
+      if (origin !== window.location.origin) {
         return;
       }
 
@@ -95,25 +90,23 @@ export function GoogleSignInButton({
       if (payload.type === 'NITOSI_GOOGLE_AUTH_SUCCESS' && payload.code) {
         setLoading(true);
         try {
-          const data = await apiFetch<{
-            token: string;
-            user: AuthUser;
-            intentId: string | null;
-            returnRoute: SafeReturnRoute;
-            isNewAccount: boolean;
-            linkedExistingAccount: boolean;
-          }>('/api/auth/google/exchange', {
-            method: 'POST',
-            body: JSON.stringify({ code: payload.code }),
-          });
-          setSession(data.token, data.user);
+          const data = await exchangeGoogleHandoffOnce(payload.code);
+          if (!data.user || data.alreadyHandled) {
+            return;
+          }
           pushToast({
             title: data.linkedExistingAccount
               ? `Signed in & linked Google to ${data.user.fullName}`
               : `Signed in as ${data.user.fullName}`,
             tone: 'success',
           });
-          onSuccess?.(data);
+          onSuccess?.({
+            user: data.user,
+            intentId: data.intentId,
+            returnRoute: data.returnRoute,
+            isNewAccount: data.isNewAccount,
+            linkedExistingAccount: data.linkedExistingAccount,
+          });
         } catch (err) {
           const msg = err instanceof ApiClientError ? err.message : 'Unable to verify Google sign-in.';
           onError?.(msg);
@@ -126,7 +119,7 @@ export function GoogleSignInButton({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [onError, onSuccess, pushToast, setSession]);
+  }, [onError, onSuccess, pushToast]);
 
   const handleClick = async () => {
     if (configured === false) {
@@ -202,7 +195,7 @@ export function GoogleSignInButton({
       <button
         type="button"
         onClick={handleClick}
-        disabled={loading}
+        disabled={loading || authStatus === 'AUTHENTICATING'}
         aria-label={label}
         className="w-full min-h-[46px] inline-flex items-center justify-center gap-3 border border-[#22221F]/25 bg-white px-4 py-2.5 text-sm font-medium text-[#22221F] shadow-2xs hover:bg-[#F5F2EA] hover:border-[#22221F]/45 disabled:opacity-55 transition-colors cursor-pointer"
       >

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireRole } from '../middleware/auth';
+import { asyncHandler } from '../middleware/errorHandler';
 import { adminClassifyProductSchema, adminVerifyBusinessSchema } from '../../shared/validation';
 import {
   classifyPharmacyProduct,
@@ -17,84 +18,94 @@ export const adminRouter = Router();
 
 adminRouter.use(requireRole('ADMIN'));
 
-adminRouter.get('/overview', (_req, res) => {
-  res.json(getAdminDashboardOverview());
-});
+adminRouter.get(
+  '/overview',
+  asyncHandler(async (_req, res) => {
+    res.json(await getAdminDashboardOverview());
+  }),
+);
 
-adminRouter.post('/pharmacy-products/:id/classify', (req, res, next) => {
-  try {
+adminRouter.post(
+  '/pharmacy-products/:id/classify',
+  asyncHandler(async (req, res) => {
     const input = adminClassifyProductSchema.parse(req.body);
-    classifyPharmacyProduct(req.authUser!, String(req.params.id), {
-      regulatoryClassification: input.regulatoryClassification,
-      listingStatus: input.listingStatus,
-      reason: input.reason,
-    });
+    await classifyPharmacyProduct(
+      req.authUser!,
+      String(req.params.id),
+      {
+        regulatoryClassification: input.regulatoryClassification,
+        listingStatus: input.listingStatus,
+        reason: input.reason,
+      },
+      req.requestId,
+    );
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-adminRouter.post('/businesses/:id/verify', (req, res, next) => {
-  try {
+adminRouter.post(
+  '/businesses/:id/verify',
+  asyncHandler(async (req, res) => {
     const input = adminVerifyBusinessSchema.parse(req.body);
-    verifyOrSuspendBusiness(req.authUser!, String(req.params.id), {
-      verificationStatus: input.verificationStatus,
-      hoursVerified: input.hoursVerified,
-      reviewNote: input.reviewNote,
-    });
+    await verifyOrSuspendBusiness(
+      req.authUser!,
+      String(req.params.id),
+      {
+        verificationStatus: input.verificationStatus,
+        hoursVerified: input.hoursVerified,
+        reviewNote: input.reviewNote,
+      },
+      req.requestId,
+    );
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-adminRouter.post('/users/:id/suspend', (req, res, next) => {
-  try {
+adminRouter.post(
+  '/users/:id/suspend',
+  asyncHandler(async (req, res) => {
     const { suspended } = z.object({ suspended: z.boolean() }).parse(req.body);
-    toggleUserSuspension(req.authUser!, String(req.params.id), suspended);
+    await toggleUserSuspension(req.authUser!, String(req.params.id), suspended, req.requestId);
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-adminRouter.post('/tickets/:id/resolve', (req, res, next) => {
-  try {
+adminRouter.post(
+  '/tickets/:id/resolve',
+  asyncHandler(async (req, res) => {
     const input = z
       .object({
         status: z.enum(['IN_PROGRESS', 'RESOLVED']),
         resolutionNote: z.string().trim().min(3).max(400),
       })
       .parse(req.body);
-    resolveSupportTicket(req.authUser!, String(req.params.id), input.status, input.resolutionNote);
+    await resolveSupportTicket(req.authUser!, String(req.params.id), input.status, input.resolutionNote, req.requestId);
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-adminRouter.post('/orders/:id/refund', (req, res, next) => {
-  try {
+adminRouter.post(
+  '/orders/:id/refund',
+  asyncHandler(async (req, res) => {
     const { reason } = z.object({ reason: z.string().trim().min(4).max(240) }).parse(req.body);
-    const result = refundOrderPayment(req.authUser!, String(req.params.id), reason);
+    const result = await refundOrderPayment(req.authUser!, String(req.params.id), reason, req.requestId);
     res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-adminRouter.patch('/config/:key', (req, res, next) => {
-  try {
+adminRouter.patch(
+  '/config/:key',
+  asyncHandler(async (req, res) => {
     const { value } = z.object({ value: z.string().trim().min(1).max(120) }).parse(req.body);
-    updateSystemConfiguration(req.authUser!, String(req.params.key), value);
+    await updateSystemConfiguration(req.authUser!, String(req.params.key), value, req.requestId);
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-adminRouter.post('/jobs/run-expiry', (_req, res) => {
-  const result = runPendingBackgroundJobs();
-  res.json(result);
-});
+adminRouter.post(
+  '/jobs/run-expiry',
+  asyncHandler(async (_req, res) => {
+    const result = await runPendingBackgroundJobs();
+    res.json(result);
+  }),
+);

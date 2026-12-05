@@ -1,4 +1,4 @@
-import { getDb } from '../db/client';
+import { getDb, toBool, toInt, toIso, toIsoOrNull, toNum } from '../db/client';
 import { AppError } from '../middleware/errorHandler';
 import type {
   AvailabilityConfidence,
@@ -35,33 +35,31 @@ function computeIsOpenNow(hours: BusinessHour[], hoursVerified: boolean): boolea
   return currentHHMM >= today.openTime && currentHHMM <= today.closeTime;
 }
 
-function loadHoursForBusinessIds(businessIds: string[]): Map<string, BusinessHour[]> {
+async function loadHoursForBusinessIds(businessIds: string[]): Promise<Map<string, BusinessHour[]>> {
   const result = new Map<string, BusinessHour[]>();
   if (businessIds.length === 0) return result;
   const db = getDb();
-  const placeholders = businessIds.map(() => '?').join(',');
-  const rows = db
-    .prepare(
-      `SELECT business_id, day_of_week, open_time, close_time, is_closed
-       FROM business_hours
-       WHERE business_id IN (${placeholders})
-       ORDER BY day_of_week ASC`,
-    )
-    .all(...businessIds) as {
+  const rowsRes = await db.query<{
     business_id: string;
     day_of_week: number;
     open_time: string;
     close_time: string;
-    is_closed: number;
-  }[];
+    is_closed: boolean | number;
+  }>(
+    `SELECT business_id, day_of_week, open_time, close_time, is_closed
+     FROM business_hours
+     WHERE business_id = ANY($1::text[])
+     ORDER BY day_of_week ASC`,
+    [businessIds],
+  );
 
-  for (const r of rows) {
+  for (const r of rowsRes.rows) {
     const list = result.get(r.business_id) || [];
     list.push({
-      dayOfWeek: r.day_of_week,
+      dayOfWeek: toInt(r.day_of_week),
       openTime: r.open_time,
       closeTime: r.close_time,
-      isClosed: r.is_closed === 1,
+      isClosed: toBool(r.is_closed),
     });
     result.set(r.business_id, list);
   }
@@ -70,7 +68,7 @@ function loadHoursForBusinessIds(businessIds: string[]): Map<string, BusinessHou
 
 function mapBusinessRow(row: Record<string, unknown>, hoursMap: Map<string, BusinessHour[]>): BusinessSummary {
   const id = String(row.id);
-  const hoursVerified = Number(row.hours_verified) === 1;
+  const hoursVerified = toBool(row.hours_verified);
   const hours = hoursMap.get(id) || [];
   return {
     id,
@@ -87,18 +85,21 @@ function mapBusinessRow(row: Record<string, unknown>, hoursMap: Map<string, Busi
     area: String(row.area),
     address: String(row.address),
     landmark: String(row.landmark || ''),
-    latitude: Number(row.latitude),
-    longitude: Number(row.longitude),
+    latitude: toNum(row.latitude),
+    longitude: toNum(row.longitude),
     phone: String(row.phone),
     email: String(row.email),
     heroImageUrl: String(row.hero_image_url),
-    isFeatured: Number(row.is_featured) === 1,
-    isDemo: Number(row.is_demo ?? 0) === 1,
+    isFeatured: toBool(row.is_featured),
+    isDemo: toBool(row.is_demo),
     hoursVerified,
     isOpenNow: computeIsOpenNow(hours, hoursVerified),
     hours,
-    averageResponseMinutes: row.average_response_minutes !== null ? Number(row.average_response_minutes) : null,
-    createdAt: String(row.created_at),
+    averageResponseMinutes:
+      row.average_response_minutes !== null && row.average_response_minutes !== undefined
+        ? toInt(row.average_response_minutes)
+        : null,
+    createdAt: toIso(row.created_at),
   };
 }
 
@@ -133,28 +134,31 @@ export function mapPharmacyProductRow(
     imageUrl: p.image_url ? String(p.image_url) : null,
     strengthOrPack: String(p.strength_or_pack),
     category: String(p.category),
-    requiresPharmacistReview: Number(p.requires_pharmacist_review) === 1,
-    requiresPrescription: Number(p.requires_prescription) === 1,
+    requiresPharmacistReview: toBool(p.requires_pharmacist_review),
+    requiresPrescription: toBool(p.requires_prescription),
     regulatoryClassification: (p.regulatory_classification || 'NOT_APPROVED') as ProductRegulatoryClassification,
     listingStatus: (p.listing_status || 'PENDING_ADMIN_APPROVAL') as ProductListingStatus,
     availabilityConfidence: p.availability_confidence as AvailabilityConfidence,
-    indicativePriceKobo: p.indicative_price_kobo !== null ? Number(p.indicative_price_kobo) : null,
-    stockQuantity: Number(p.stock_quantity ?? 0),
-    lastConfirmedAt: p.last_confirmed_at ? String(p.last_confirmed_at) : null,
+    indicativePriceKobo:
+      p.indicative_price_kobo !== null && p.indicative_price_kobo !== undefined
+        ? toInt(p.indicative_price_kobo)
+        : null,
+    stockQuantity: toInt(p.stock_quantity, 0),
+    lastConfirmedAt: toIsoOrNull(p.last_confirmed_at),
     notes: p.notes ? String(p.notes) : null,
   };
 }
 
-export function isPharmacyCheckoutEnabled(): boolean {
+export async function isPharmacyCheckoutEnabled(): Promise<boolean> {
   const db = getDb();
-  const row = db
-    .prepare("SELECT value FROM system_configurations WHERE key = 'pharmacy_online_checkout_enabled' LIMIT 1")
-    .get() as { value: string } | undefined;
+  const row = await db.queryOne<{ value: string }>(
+    "SELECT value FROM system_configurations WHERE key = 'pharmacy_online_checkout_enabled' LIMIT 1",
+  );
   return row?.value === 'true';
 }
 
 interface DiscoveryCursor {
-  d: number; // is_demo (0 or 1)
+  d: number; // 0 (false) or 1 (true)
   c: string; // created_at ISO string
   i: string; // business id tie-breaker
 }
@@ -181,88 +185,90 @@ function decodeCursor(raw: string): DiscoveryCursor {
   }
 }
 
-/**
- * Public discovery query with SQL-level cursor pagination (default & initial limit = 5).
- * Deterministic keyset order: (is_demo ASC, created_at DESC, id DESC) so real verified businesses
- * appear first, newly verified businesses rank reliably, and pages never duplicate or skip rows.
- */
-export function listBusinessesPaginated(filters?: {
+export async function listBusinessesPaginated(filters?: {
   type?: BusinessType;
   area?: string;
   verifiedOnly?: boolean;
   openNowOnly?: boolean;
   limit?: number;
   cursor?: string | null;
-}): PaginatedBusinessesResponse {
+}): Promise<PaginatedBusinessesResponse> {
   const db = getDb();
-  const rawLimit = typeof filters?.limit === 'number' && Number.isFinite(filters.limit)
-    ? Math.trunc(filters.limit)
-    : DEFAULT_DISCOVERY_LIMIT;
+  const rawLimit =
+    typeof filters?.limit === 'number' && Number.isFinite(filters.limit)
+      ? Math.trunc(filters.limit)
+      : DEFAULT_DISCOVERY_LIMIT;
   const limit = Math.min(MAX_DISCOVERY_LIMIT, Math.max(1, rawLimit));
 
   const clauses: string[] = ["b.verification_status = 'VERIFIED'"];
-  const params: (string | number)[] = [];
+  const params: unknown[] = [];
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
 
   if (!isDemoDiscoveryVisible()) {
-    clauses.push('b.is_demo = 0');
+    clauses.push('b.is_demo = FALSE');
   }
   if (filters?.type) {
-    clauses.push('b.type = ?');
-    params.push(filters.type);
+    clauses.push(`b.type = ${pushParam(filters.type)}`);
   }
   if (filters?.area && filters.area !== 'All Osogbo') {
-    clauses.push('b.area = ?');
-    params.push(filters.area);
+    clauses.push(`b.area = ${pushParam(filters.area)}`);
   }
   if (filters?.openNowOnly) {
     const { dayOfWeek, currentHHMM } = getLagosNowParts();
+    const pDay = pushParam(dayOfWeek);
+    const pOpen = pushParam(currentHHMM);
+    const pClose = pushParam(currentHHMM);
     clauses.push(
-      `b.hours_verified = 1 AND EXISTS (
+      `b.hours_verified = TRUE AND EXISTS (
         SELECT 1 FROM business_hours bh
         WHERE bh.business_id = b.id
-          AND bh.day_of_week = ?
-          AND bh.is_closed = 0
-          AND bh.open_time <= ?
-          AND bh.close_time >= ?
+          AND bh.day_of_week = ${pDay}
+          AND bh.is_closed = FALSE
+          AND bh.open_time <= ${pOpen}
+          AND bh.close_time >= ${pClose}
       )`,
     );
-    params.push(dayOfWeek, currentHHMM, currentHHMM);
   }
 
   if (filters?.cursor) {
     const cur = decodeCursor(filters.cursor);
-    // Keyset condition matching ORDER BY b.is_demo ASC, b.created_at DESC, b.id DESC
+    const curDemoBool = cur.d === 1;
+    const pDemo = pushParam(curDemoBool);
+    const pCreated = pushParam(cur.c);
+    const pId = pushParam(cur.i);
     clauses.push(
-      `(b.is_demo > ? OR (b.is_demo = ? AND (b.created_at < ? OR (b.created_at = ? AND b.id < ?))))`,
+      `(b.is_demo > ${pDemo} OR (b.is_demo = ${pDemo} AND (b.created_at < ${pCreated}::timestamptz OR (b.created_at = ${pCreated}::timestamptz AND b.id < ${pId}))))`,
     );
-    params.push(cur.d, cur.d, cur.c, cur.c, cur.i);
   }
 
+  const pLimit = pushParam(limit + 1);
   const whereSql = `WHERE ${clauses.join(' AND ')}`;
-  const rows = db
-    .prepare(
-      `SELECT b.id, b.organisation_id, b.slug, b.name, b.type, b.category_label, b.tagline, b.description,
-              b.verification_status, b.pcn_license_ref, b.superintendent_pharmacist,
-              b.area, b.address, b.landmark, b.latitude, b.longitude, b.phone, b.email, b.hero_image_url,
-              b.is_featured, b.is_demo, b.hours_verified, b.average_response_minutes, b.created_at
-       FROM businesses b
-       ${whereSql}
-       ORDER BY b.is_demo ASC, b.created_at DESC, b.id DESC
-       LIMIT ?`,
-    )
-    .all(...params, limit + 1) as Record<string, unknown>[];
+  const rowsRes = await db.query(
+    `SELECT b.id, b.organisation_id, b.slug, b.name, b.type, b.category_label, b.tagline, b.description,
+            b.verification_status, b.pcn_license_ref, b.superintendent_pharmacist,
+            b.area, b.address, b.landmark, b.latitude, b.longitude, b.phone, b.email, b.hero_image_url,
+            b.is_featured, b.is_demo, b.hours_verified, b.average_response_minutes, b.created_at
+     FROM businesses b
+     ${whereSql}
+     ORDER BY b.is_demo ASC, b.created_at DESC, b.id DESC
+     LIMIT ${pLimit}`,
+    params,
+  );
 
-  const hasMore = rows.length > limit;
-  const pageRows = hasMore ? rows.slice(0, limit) : rows;
-  const hoursMap = loadHoursForBusinessIds(pageRows.map((r) => String(r.id)));
+  const hasMore = rowsRes.rows.length > limit;
+  const pageRows = hasMore ? rowsRes.rows.slice(0, limit) : rowsRes.rows;
+  const hoursMap = await loadHoursForBusinessIds(pageRows.map((r) => String(r.id)));
   const businesses = pageRows.map((r) => mapBusinessRow(r, hoursMap));
 
   const lastRow = pageRows[pageRows.length - 1];
   const nextCursor =
     hasMore && lastRow
       ? encodeCursor({
-          d: Number(lastRow.is_demo ?? 0) === 1 ? 1 : 0,
-          c: String(lastRow.created_at),
+          d: toBool(lastRow.is_demo) ? 1 : 0,
+          c: toIso(lastRow.created_at),
           i: String(lastRow.id),
         })
       : null;
@@ -274,7 +280,7 @@ export function listBusinessesPaginated(filters?: {
   };
 }
 
-export function listBusinesses(filters?: {
+export async function listBusinesses(filters?: {
   type?: BusinessType;
   area?: string;
   verifiedOnly?: boolean;
@@ -282,10 +288,14 @@ export function listBusinesses(filters?: {
   includeSuspended?: boolean;
   includeUnverified?: boolean;
   includeDemo?: boolean;
-}): BusinessSummary[] {
+}): Promise<BusinessSummary[]> {
   const db = getDb();
   const clauses: string[] = [];
-  const params: (string | number)[] = [];
+  const params: unknown[] = [];
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
 
   if (!filters?.includeUnverified) {
     clauses.push("verification_status = 'VERIFIED'");
@@ -293,33 +303,30 @@ export function listBusinesses(filters?: {
     clauses.push("verification_status != 'SUSPENDED'");
   }
   if (!filters?.includeDemo && !isDemoDiscoveryVisible()) {
-    clauses.push('is_demo = 0');
+    clauses.push('is_demo = FALSE');
   }
   if (filters?.type) {
-    clauses.push('type = ?');
-    params.push(filters.type);
+    clauses.push(`type = ${pushParam(filters.type)}`);
   }
   if (filters?.area && filters.area !== 'All Osogbo') {
-    clauses.push('area = ?');
-    params.push(filters.area);
+    clauses.push(`area = ${pushParam(filters.area)}`);
   }
   if (filters?.verifiedOnly) {
     clauses.push("verification_status = 'VERIFIED'");
   }
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db
-    .prepare(
-      `SELECT * FROM businesses ${whereSql}
-       ORDER BY is_demo ASC,
-                CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END,
-                created_at DESC,
-                id DESC`,
-    )
-    .all(...params) as Record<string, unknown>[];
+  const rowsRes = await db.query(
+    `SELECT * FROM businesses ${whereSql}
+     ORDER BY is_demo ASC,
+              CASE WHEN verification_status = 'VERIFIED' THEN 0 ELSE 1 END,
+              created_at DESC,
+              id DESC`,
+    params,
+  );
 
-  const hoursMap = loadHoursForBusinessIds(rows.map((r) => String(r.id)));
-  const mapped = rows.map((r) => mapBusinessRow(r, hoursMap));
+  const hoursMap = await loadHoursForBusinessIds(rowsRes.rows.map((r) => String(r.id)));
+  const mapped = rowsRes.rows.map((r) => mapBusinessRow(r, hoursMap));
 
   if (filters?.openNowOnly) {
     return mapped.filter((b) => b.hoursVerified && b.isOpenNow);
@@ -327,53 +334,52 @@ export function listBusinesses(filters?: {
   return mapped;
 }
 
-export function getBusinessBySlugOrId(
+export async function getBusinessBySlugOrId(
   slugOrId: string,
   options?: { includeUnverified?: boolean },
-): {
+): Promise<{
   business: BusinessSummary;
   pharmacyProducts: PharmacyProductItem[];
   menuItems: MenuItemRecord[];
   pharmacyCheckoutEnabled: boolean;
-} | null {
+} | null> {
   const db = getDb();
   const extraClauses: string[] = [];
   if (!options?.includeUnverified) {
     extraClauses.push("verification_status = 'VERIFIED'");
     if (!isDemoDiscoveryVisible()) {
-      extraClauses.push('is_demo = 0');
+      extraClauses.push('is_demo = FALSE');
     }
   }
   const extraSql = extraClauses.length > 0 ? `AND ${extraClauses.join(' AND ')}` : '';
-  const row = db
-    .prepare(`SELECT * FROM businesses WHERE (slug = ? OR id = ?) ${extraSql} LIMIT 1`)
-    .get(slugOrId, slugOrId) as Record<string, unknown> | undefined;
-
-  if (!row) return null;
-  const hoursMap = loadHoursForBusinessIds([String(row.id)]);
-  const business = mapBusinessRow(row, hoursMap);
-
-  const productRows = db
-    .prepare('SELECT * FROM pharmacy_products WHERE business_id = ? ORDER BY availability_confidence ASC, name ASC')
-    .all(business.id) as Record<string, unknown>[];
-
-  const pharmacyProducts: PharmacyProductItem[] = productRows.map((p) =>
-    mapPharmacyProductRow(p, business),
+  const row = await db.queryOne(
+    `SELECT * FROM businesses WHERE (slug = $1 OR id = $2) ${extraSql} LIMIT 1`,
+    [slugOrId, slugOrId],
   );
 
-  const menuRows = db
-    .prepare('SELECT * FROM menu_items WHERE business_id = ? ORDER BY menu_category ASC, name ASC')
-    .all(business.id) as Record<string, unknown>[];
+  if (!row) return null;
+  const hoursMap = await loadHoursForBusinessIds([String(row.id)]);
+  const business = mapBusinessRow(row, hoursMap);
 
-  const menuItems: MenuItemRecord[] = menuRows.map((m) => ({
+  const productRes = await db.query(
+    'SELECT * FROM pharmacy_products WHERE business_id = $1 ORDER BY availability_confidence ASC, name ASC',
+    [business.id],
+  );
+  const pharmacyProducts: PharmacyProductItem[] = productRes.rows.map((p) => mapPharmacyProductRow(p, business));
+
+  const menuRes = await db.query(
+    'SELECT * FROM menu_items WHERE business_id = $1 ORDER BY menu_category ASC, name ASC',
+    [business.id],
+  );
+  const menuItems: MenuItemRecord[] = menuRes.rows.map((m) => ({
     id: String(m.id),
     businessId: business.id,
     menuCategory: String(m.menu_category),
     name: String(m.name),
     description: String(m.description),
-    priceKobo: Number(m.price_kobo),
-    prepTimeMinutes: Number(m.prep_time_minutes),
-    isAvailable: Number(m.is_available) === 1,
+    priceKobo: toInt(m.price_kobo),
+    prepTimeMinutes: toInt(m.prep_time_minutes),
+    isAvailable: toBool(m.is_available),
     dietaryNote: m.dietary_note ? String(m.dietary_note) : null,
     imageUrl: m.image_url ? String(m.image_url) : null,
   }));
@@ -382,128 +388,77 @@ export function getBusinessBySlugOrId(
     business,
     pharmacyProducts,
     menuItems,
-    pharmacyCheckoutEnabled: isPharmacyCheckoutEnabled(),
+    pharmacyCheckoutEnabled: await isPharmacyCheckoutEnabled(),
   };
 }
 
-function trigramSimilarity(a: string, b: string): number {
-  const clean = (s: string) => `  ${s.toLowerCase().replace(/[^a-z0-9 ]/g, '')}  `;
-  const sa = clean(a);
-  const sb = clean(b);
-  const trigrams = (s: string) => {
-    const set = new Set<string>();
-    for (let i = 0; i <= s.length - 3; i++) {
-      set.add(s.slice(i, i + 3));
-    }
-    return set;
-  };
-  const ta = trigrams(sa);
-  const tb = trigrams(sb);
-  if (ta.size === 0 || tb.size === 0) return 0;
-  let intersection = 0;
-  for (const t of ta) {
-    if (tb.has(t)) intersection += 1;
-  }
-  return (2 * intersection) / (ta.size + tb.size);
-}
-
-export function universalSearch(params: {
+export async function universalSearch(params: {
   query: string;
   area?: string;
   category?: BusinessType | 'ALL';
   verifiedOnly?: boolean;
   openNowOnly?: boolean;
   actorRole?: string | null;
-}): UniversalSearchResults {
+}): Promise<UniversalSearchResults> {
   const db = getDb();
   const q = params.query.trim();
-  trackAnalyticsEvent('universal_search', params.actorRole ?? null, {
+  await trackAnalyticsEvent('universal_search', params.actorRole ?? null, {
     hasQuery: q.length > 0,
     area: params.area || 'All Osogbo',
     category: params.category || 'ALL',
   });
 
-  const allBusinesses = listBusinesses({
+  const allBusinesses = await listBusinesses({
     area: params.area,
     verifiedOnly: true,
     openNowOnly: params.openNowOnly,
   });
 
-  const allowedBizIds = new Set(allBusinesses.map((b) => b.id));
+  const allowedBizIds = allBusinesses.map((b) => b.id);
   const bizById = new Map(allBusinesses.map((b) => [b.id, b]));
 
   let matchedBizIds = new Set<string>();
-  let matchedProductIds = new Set<string>();
-  let matchedMenuIds = new Set<string>();
+  let pharmacyProducts: PharmacyProductItem[] = [];
+  let menuItems: (MenuItemRecord & {
+    businessName: string;
+    businessSlug: string;
+    businessArea: string;
+    businessVerificationStatus?: VerificationStatus;
+  })[] = [];
+
+  if (allowedBizIds.length === 0) {
+    return {
+      query: q,
+      pharmacyCheckoutEnabled: await isPharmacyCheckoutEnabled(),
+      pharmacies: [],
+      pharmacyProducts: [],
+      restaurants: [],
+      menuItems: [],
+      localBusinesses: [],
+    };
+  }
 
   if (!q) {
     for (const b of allBusinesses) matchedBizIds.add(b.id);
   } else {
-    const ftsQuery = q
-      .split(/\s+/)
-      .map((term) => term.replace(/[^a-zA-Z0-9]/g, ''))
-      .filter(Boolean)
-      .map((term) => `${term}*`)
-      .join(' ');
-
-    if (ftsQuery) {
-      try {
-        const ftsRows = db
-          .prepare('SELECT entity_id, entity_type, business_id FROM search_index WHERE search_index MATCH ? LIMIT 60')
-          .all(ftsQuery) as { entity_id: string; entity_type: string; business_id: string }[];
-        for (const r of ftsRows) {
-          if (!allowedBizIds.has(r.business_id)) continue;
-          if (r.entity_type === 'PHARMACY_PRODUCT') matchedProductIds.add(r.entity_id);
-          else if (r.entity_type === 'MENU_ITEM') matchedMenuIds.add(r.entity_id);
-          else matchedBizIds.add(r.entity_id);
-        }
-      } catch {
-        // Fallback smoothly
-      }
-    }
-
-    const qLower = q.toLowerCase();
-    for (const b of allBusinesses) {
-      const hay = `${b.name} ${b.categoryLabel} ${b.tagline} ${b.area}`;
-      if (hay.toLowerCase().includes(qLower) || trigramSimilarity(q, b.name) >= 0.28) {
-        matchedBizIds.add(b.id);
-      }
-    }
-
-    const allProds = db.prepare('SELECT id, business_id, name, brand, generic_name, category FROM pharmacy_products').all() as {
-      id: string;
-      business_id: string;
-      name: string;
-      brand: string;
-      generic_name: string;
-      category: string;
-    }[];
-    for (const p of allProds) {
-      if (!allowedBizIds.has(p.business_id)) continue;
-      const hay = `${p.name} ${p.brand} ${p.generic_name} ${p.category}`;
-      if (
-        hay.toLowerCase().includes(qLower) ||
-        trigramSimilarity(q, p.name) >= 0.28 ||
-        trigramSimilarity(q, p.generic_name) >= 0.28
-      ) {
-        matchedProductIds.add(p.id);
-      }
-    }
-
-    const allMenus = db.prepare('SELECT id, business_id, name, menu_category, description FROM menu_items').all() as {
-      id: string;
-      business_id: string;
-      name: string;
-      menu_category: string;
-      description: string;
-    }[];
-    for (const m of allMenus) {
-      if (!allowedBizIds.has(m.business_id)) continue;
-      const hay = `${m.name} ${m.menu_category} ${m.description}`;
-      if (hay.toLowerCase().includes(qLower) || trigramSimilarity(q, m.name) >= 0.28) {
-        matchedMenuIds.add(m.id);
-      }
-    }
+    const likePattern = `%${q}%`;
+    const bizMatchRes = await db.query<{ id: string }>(
+      `SELECT id FROM businesses
+       WHERE id = ANY($1::text[])
+         AND (
+           to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(category_label, '') || ' ' || coalesce(tagline, '') || ' ' || coalesce(area, ''))
+             @@ websearch_to_tsquery('simple', $2)
+           OR name ILIKE $3
+           OR category_label ILIKE $3
+           OR tagline ILIKE $3
+           OR area ILIKE $3
+           OR similarity(name, $2) >= 0.25
+           OR similarity(category_label, $2) >= 0.28
+         )
+       ORDER BY similarity(name, $2) DESC`,
+      [allowedBizIds, q, likePattern],
+    );
+    matchedBizIds = new Set(bizMatchRes.rows.map((r) => r.id));
   }
 
   const pharmacies =
@@ -521,21 +476,31 @@ export function universalSearch(params: {
       ? []
       : allBusinesses.filter((b) => b.type === 'LOCAL_BUSINESS' && matchedBizIds.has(b.id));
 
-  let pharmacyProducts: PharmacyProductItem[] = [];
   if (!params.category || params.category === 'ALL' || params.category === 'PHARMACY') {
-    const prodSql = q
-      ? `SELECT * FROM pharmacy_products WHERE id IN (${Array.from(matchedProductIds).map(() => '?').join(',') || "''"})`
-      : 'SELECT * FROM pharmacy_products';
-    const prodRows = (
-      q && matchedProductIds.size === 0
-        ? []
-        : q
-          ? db.prepare(prodSql).all(...Array.from(matchedProductIds))
-          : db.prepare(prodSql).all()
-    ) as Record<string, unknown>[];
+    const prodRes = q
+      ? await db.query(
+          `SELECT * FROM pharmacy_products
+           WHERE business_id = ANY($1::text[])
+             AND (
+               to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(brand, '') || ' ' || coalesce(generic_name, '') || ' ' || coalesce(category, ''))
+                 @@ websearch_to_tsquery('simple', $2)
+               OR name ILIKE $3
+               OR brand ILIKE $3
+               OR generic_name ILIKE $3
+               OR category ILIKE $3
+               OR similarity(name, $2) >= 0.25
+               OR similarity(generic_name, $2) >= 0.25
+             )
+           ORDER BY GREATEST(similarity(name, $2), similarity(generic_name, $2)) DESC, name ASC`,
+          [allowedBizIds, q, `%${q}%`],
+        )
+      : await db.query(
+          'SELECT * FROM pharmacy_products WHERE business_id = ANY($1::text[]) ORDER BY name ASC',
+          [allowedBizIds],
+        );
 
-    pharmacyProducts = prodRows
-      .filter((p) => allowedBizIds.has(String(p.business_id)))
+    pharmacyProducts = prodRes.rows
+      .filter((p) => bizById.has(String(p.business_id)))
       .map((p) => {
         const b = bizById.get(String(p.business_id))!;
         return mapPharmacyProductRow(p, b);
@@ -548,26 +513,29 @@ export function universalSearch(params: {
       });
   }
 
-  let menuItems: (MenuItemRecord & {
-    businessName: string;
-    businessSlug: string;
-    businessArea: string;
-    businessVerificationStatus?: VerificationStatus;
-  })[] = [];
   if (!params.category || params.category === 'ALL' || params.category === 'RESTAURANT') {
-    const menuSql = q
-      ? `SELECT * FROM menu_items WHERE id IN (${Array.from(matchedMenuIds).map(() => '?').join(',') || "''"})`
-      : 'SELECT * FROM menu_items';
-    const menuRows = (
-      q && matchedMenuIds.size === 0
-        ? []
-        : q
-          ? db.prepare(menuSql).all(...Array.from(matchedMenuIds))
-          : db.prepare(menuSql).all()
-    ) as Record<string, unknown>[];
+    const menuRes = q
+      ? await db.query(
+          `SELECT * FROM menu_items
+           WHERE business_id = ANY($1::text[])
+             AND (
+               to_tsvector('simple', coalesce(name, '') || ' ' || coalesce(menu_category, '') || ' ' || coalesce(description, ''))
+                 @@ websearch_to_tsquery('simple', $2)
+               OR name ILIKE $3
+               OR menu_category ILIKE $3
+               OR description ILIKE $3
+               OR similarity(name, $2) >= 0.25
+             )
+           ORDER BY similarity(name, $2) DESC, name ASC`,
+          [allowedBizIds, q, `%${q}%`],
+        )
+      : await db.query(
+          'SELECT * FROM menu_items WHERE business_id = ANY($1::text[]) ORDER BY name ASC',
+          [allowedBizIds],
+        );
 
-    menuItems = menuRows
-      .filter((m) => allowedBizIds.has(String(m.business_id)))
+    menuItems = menuRes.rows
+      .filter((m) => bizById.has(String(m.business_id)))
       .map((m) => {
         const b = bizById.get(String(m.business_id))!;
         return {
@@ -580,9 +548,9 @@ export function universalSearch(params: {
           menuCategory: String(m.menu_category),
           name: String(m.name),
           description: String(m.description),
-          priceKobo: Number(m.price_kobo),
-          prepTimeMinutes: Number(m.prep_time_minutes),
-          isAvailable: Number(m.is_available) === 1,
+          priceKobo: toInt(m.price_kobo),
+          prepTimeMinutes: toInt(m.prep_time_minutes),
+          isAvailable: toBool(m.is_available),
           dietaryNote: m.dietary_note ? String(m.dietary_note) : null,
           imageUrl: m.image_url ? String(m.image_url) : null,
         };
@@ -597,7 +565,7 @@ export function universalSearch(params: {
 
   return {
     query: q,
-    pharmacyCheckoutEnabled: isPharmacyCheckoutEnabled(),
+    pharmacyCheckoutEnabled: await isPharmacyCheckoutEnabled(),
     pharmacies,
     pharmacyProducts,
     restaurants,

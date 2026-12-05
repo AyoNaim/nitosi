@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
-import { getDb, withTransaction } from '../db/client';
+import { getRequiredSessionSecret } from '../config/env';
+import { getDb, toBool, toInt, withTransaction } from '../db/client';
 import type { AuthUser } from '../../shared/types';
 import { ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../middleware/errorHandler';
 import { createNotificationSafe } from './jobScheduler';
 import { trackAnalyticsEvent } from './analyticsService';
+import { recordAuditLogSafe } from './adminService';
 
 export interface PaymentInitializationResult {
   provider: 'FLUTTERWAVE' | 'PAYSTACK';
@@ -15,46 +17,51 @@ export interface PaymentInitializationResult {
   sandboxVerificationToken?: string;
 }
 
-const SANDBOX_WEBHOOK_SECRET = crypto.randomBytes(24).toString('hex');
+function getDeterministicSandboxWebhookSecret(): string {
+  // Deterministic across serverless instances sharing SESSION_SECRET
+  return crypto
+    .createHmac('sha256', getRequiredSessionSecret())
+    .update('nitosi-sandbox-webhook-v1')
+    .digest('hex');
+}
 
 export function getWebhookSecret(provider: 'FLUTTERWAVE' | 'PAYSTACK'): string {
   if (provider === 'FLUTTERWAVE') {
-    return process.env.FLW_WEBHOOK_HASH?.trim() || SANDBOX_WEBHOOK_SECRET;
+    return process.env.FLW_WEBHOOK_HASH?.trim() || getDeterministicSandboxWebhookSecret();
   }
-  return process.env.PAYSTACK_SECRET_KEY?.trim() || SANDBOX_WEBHOOK_SECRET;
+  return process.env.PAYSTACK_SECRET_KEY?.trim() || getDeterministicSandboxWebhookSecret();
 }
 
 export async function initializeOrderPayment(
   customer: AuthUser,
   orderId: string,
   overrideProvider?: 'FLUTTERWAVE' | 'PAYSTACK',
+  requestId?: string,
 ): Promise<PaymentInitializationResult> {
   const db = getDb();
-  const order = db
-    .prepare(
-      `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
-              payment_provider, payment_reference, requires_pharmacist_confirmation, requires_prescription_validation
-       FROM orders WHERE id = ? LIMIT 1`,
-    )
-    .get(orderId) as
-    | {
-        id: string;
-        customer_id: string;
-        order_number: string;
-        total_kobo: number;
-        status: string;
-        payment_status: string;
-        payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
-        payment_reference: string;
-        requires_pharmacist_confirmation: number;
-        requires_prescription_validation: number;
-      }
-    | undefined;
+  const order = await db.queryOne<{
+    id: string;
+    customer_id: string;
+    order_number: string;
+    total_kobo: number;
+    status: string;
+    payment_status: string;
+    payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
+    payment_reference: string;
+    requires_pharmacist_confirmation: boolean | number;
+    requires_prescription_validation: boolean | number;
+  }>(
+    `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
+            payment_provider, payment_reference, requires_pharmacist_confirmation, requires_prescription_validation
+     FROM orders WHERE id = $1 LIMIT 1`,
+    [orderId],
+  );
 
   if (!order) throw new NotFoundError('Order not found.');
   if (order.customer_id !== customer.id) throw new ForbiddenError('Cannot initialize payment for another customer.');
   if (order.payment_status === 'PAID') throw new ConflictError('Order is already paid.');
 
+  const totalKobo = toInt(order.total_kobo);
   const provider = overrideProvider || order.payment_provider;
   const isRetryAfterFailure =
     order.payment_status === 'FAILED' ||
@@ -67,32 +74,46 @@ export async function initializeOrderPayment(
 
   const restoredStatus =
     order.status === 'PAYMENT_FAILED'
-      ? order.requires_prescription_validation === 1
+      ? toBool(order.requires_prescription_validation)
         ? 'AWAITING_PRESCRIPTION_VERIFICATION'
-        : order.requires_pharmacist_confirmation === 1
+        : toBool(order.requires_pharmacist_confirmation)
           ? 'AWAITING_PHARMACY_CONFIRMATION'
           : 'PENDING'
       : order.status;
 
   const nowIso = new Date().toISOString();
-  db.prepare(
-    `UPDATE orders
-     SET payment_status = 'INITIALIZED',
-         payment_provider = ?,
-         payment_reference = ?,
-         status = ?,
-         updated_at = ?
-     WHERE id = ?`,
-  ).run(provider, paymentReference, restoredStatus, nowIso, orderId);
+  await withTransaction(async (tx) => {
+    await tx.execute(
+      `UPDATE orders
+       SET payment_status = 'INITIALIZED',
+           payment_provider = $1,
+           payment_reference = $2,
+           status = $3,
+           updated_at = $4
+       WHERE id = $5`,
+      [provider, paymentReference, restoredStatus, nowIso, orderId],
+    );
 
-  db.prepare(
-    `UPDATE payments
-     SET status = 'INITIALIZED',
-         provider = ?,
-         reference = ?,
-         updated_at = ?
-     WHERE order_id = ?`,
-  ).run(provider, paymentReference, nowIso, orderId);
+    await tx.execute(
+      `UPDATE payments
+       SET status = 'INITIALIZED',
+           provider = $1,
+           reference = $2,
+           updated_at = $3
+       WHERE order_id = $4`,
+      [provider, paymentReference, nowIso, orderId],
+    );
+  });
+
+  await recordAuditLogSafe({
+    actor: customer,
+    action: 'PAYMENT_INITIALIZED',
+    entityType: 'ORDER',
+    entityId: orderId,
+    requestId,
+    details: `Payment initialized via ${provider} for ${order.order_number}`,
+    metadata: { provider, reference: paymentReference, amountKobo: totalKobo },
+  });
 
   const flwKey = process.env.FLW_SECRET_KEY?.trim();
   const paystackKey = process.env.PAYSTACK_SECRET_KEY?.trim();
@@ -107,7 +128,7 @@ export async function initializeOrderPayment(
         },
         body: JSON.stringify({
           tx_ref: paymentReference,
-          amount: Math.round(order.total_kobo / 100),
+          amount: Math.round(totalKobo / 100),
           currency: 'NGN',
           redirect_url: `${process.env.APP_URL || 'http://localhost:3000'}/?payment_ref=${paymentReference}`,
           customer: {
@@ -126,7 +147,7 @@ export async function initializeOrderPayment(
         return {
           provider: 'FLUTTERWAVE',
           reference: paymentReference,
-          amountKobo: order.total_kobo,
+          amountKobo: totalKobo,
           currency: 'NGN',
           mode: 'LIVE',
           checkoutUrl: json.data.link,
@@ -147,7 +168,7 @@ export async function initializeOrderPayment(
         },
         body: JSON.stringify({
           reference: paymentReference,
-          amount: order.total_kobo,
+          amount: totalKobo,
           currency: 'NGN',
           email: customer.email,
         }),
@@ -157,7 +178,7 @@ export async function initializeOrderPayment(
         return {
           provider: 'PAYSTACK',
           reference: paymentReference,
-          amountKobo: order.total_kobo,
+          amountKobo: totalKobo,
           currency: 'NGN',
           mode: 'LIVE',
           checkoutUrl: json.data.authorization_url,
@@ -168,16 +189,15 @@ export async function initializeOrderPayment(
     }
   }
 
-  // Server-signed sandbox verification token (client cannot forge webhook without server HMAC)
   const sandboxSig = crypto
     .createHmac('sha256', getWebhookSecret(provider))
-    .update(`${paymentReference}:${order.total_kobo}`)
+    .update(`${paymentReference}:${totalKobo}`)
     .digest('hex');
 
   return {
     provider,
     reference: paymentReference,
-    amountKobo: order.total_kobo,
+    amountKobo: totalKobo,
     currency: 'NGN',
     mode: 'SANDBOX',
     checkoutUrl: null,
@@ -222,24 +242,21 @@ export async function initializeUssdBankCharge(params: {
     throw new ConflictError('Unsupported Nigerian bank USSD code.');
   }
 
-  const order = db
-    .prepare(
-      `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
-              payment_provider, payment_reference
-       FROM orders WHERE id = ? LIMIT 1`,
-    )
-    .get(params.orderId) as
-    | {
-        id: string;
-        customer_id: string;
-        order_number: string;
-        total_kobo: number;
-        status: string;
-        payment_status: string;
-        payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
-        payment_reference: string;
-      }
-    | undefined;
+  const order = await db.queryOne<{
+    id: string;
+    customer_id: string;
+    order_number: string;
+    total_kobo: number;
+    status: string;
+    payment_status: string;
+    payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
+    payment_reference: string;
+  }>(
+    `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
+            payment_provider, payment_reference
+     FROM orders WHERE id = $1 LIMIT 1`,
+    [params.orderId],
+  );
 
   if (!order) throw new NotFoundError('Order not found.');
   if (order.customer_id !== params.customerId) {
@@ -249,29 +266,34 @@ export async function initializeUssdBankCharge(params: {
     throw new ConflictError('Order is already paid.');
   }
 
+  const totalKobo = toInt(order.total_kobo);
   const paymentReference =
     order.payment_provider === 'FLUTTERWAVE' && order.payment_status !== 'FAILED'
       ? order.payment_reference
       : `FLW-NIT-${crypto.randomInt(100000, 999999)}`;
 
   const nowIso = new Date().toISOString();
-  db.prepare(
-    `UPDATE orders
-     SET payment_status = 'INITIALIZED',
-         payment_provider = 'FLUTTERWAVE',
-         payment_reference = ?,
-         updated_at = ?
-     WHERE id = ?`,
-  ).run(paymentReference, nowIso, order.id);
+  await withTransaction(async (tx) => {
+    await tx.execute(
+      `UPDATE orders
+       SET payment_status = 'INITIALIZED',
+           payment_provider = 'FLUTTERWAVE',
+           payment_reference = $1,
+           updated_at = $2
+       WHERE id = $3`,
+      [paymentReference, nowIso, order.id],
+    );
 
-  db.prepare(
-    `UPDATE payments
-     SET status = 'INITIALIZED',
-         provider = 'FLUTTERWAVE',
-         reference = ?,
-         updated_at = ?
-     WHERE order_id = ?`,
-  ).run(paymentReference, nowIso, order.id);
+    await tx.execute(
+      `UPDATE payments
+       SET status = 'INITIALIZED',
+           provider = 'FLUTTERWAVE',
+           reference = $1,
+           updated_at = $2
+       WHERE order_id = $3`,
+      [paymentReference, nowIso, order.id],
+    );
+  });
 
   const flwKey = process.env.FLW_SECRET_KEY?.trim();
   const email = params.customerEmail?.trim() || '';
@@ -288,7 +310,7 @@ export async function initializeUssdBankCharge(params: {
         body: JSON.stringify({
           tx_ref: paymentReference,
           account_bank: bank.code,
-          amount: Math.round(order.total_kobo / 100),
+          amount: Math.round(totalKobo / 100),
           currency: 'NGN',
           email,
           phone_number: params.customerPhone,
@@ -317,7 +339,7 @@ export async function initializeUssdBankCharge(params: {
           provider: 'FLUTTERWAVE',
           reference: paymentReference,
           orderNumber: order.order_number,
-          amountKobo: order.total_kobo,
+          amountKobo: totalKobo,
           bankCode: bank.code,
           bankLabel: bank.label,
           mode: 'LIVE',
@@ -326,21 +348,21 @@ export async function initializeUssdBankCharge(params: {
         };
       }
 
-      // Live gateway returned error: keep order unpaid and record failed attempt cleanly
-      db.prepare("UPDATE orders SET payment_status = 'FAILED', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
+      const failIso = new Date().toISOString();
+      await db.execute("UPDATE orders SET payment_status = 'FAILED', updated_at = $1 WHERE id = $2", [
+        failIso,
         order.id,
-      );
-      db.prepare("UPDATE payments SET status = 'FAILED', updated_at = ? WHERE order_id = ?").run(
-        new Date().toISOString(),
+      ]);
+      await db.execute("UPDATE payments SET status = 'FAILED', updated_at = $1 WHERE order_id = $2", [
+        failIso,
         order.id,
-      );
+      ]);
 
       return {
         provider: 'FLUTTERWAVE',
         reference: paymentReference,
         orderNumber: order.order_number,
-        amountKobo: order.total_kobo,
+        amountKobo: totalKobo,
         bankCode: bank.code,
         bankLabel: bank.label,
         mode: 'LIVE',
@@ -348,20 +370,21 @@ export async function initializeUssdBankCharge(params: {
         bankInstruction: json.message || 'Bank USSD prompt failed. Please try another bank.',
       };
     } catch {
-      db.prepare("UPDATE orders SET payment_status = 'FAILED', updated_at = ? WHERE id = ?").run(
-        new Date().toISOString(),
+      const failIso = new Date().toISOString();
+      await db.execute("UPDATE orders SET payment_status = 'FAILED', updated_at = $1 WHERE id = $2", [
+        failIso,
         order.id,
-      );
-      db.prepare("UPDATE payments SET status = 'FAILED', updated_at = ? WHERE order_id = ?").run(
-        new Date().toISOString(),
+      ]);
+      await db.execute("UPDATE payments SET status = 'FAILED', updated_at = $1 WHERE order_id = $2", [
+        failIso,
         order.id,
-      );
+      ]);
 
       return {
         provider: 'FLUTTERWAVE',
         reference: paymentReference,
         orderNumber: order.order_number,
-        amountKobo: order.total_kobo,
+        amountKobo: totalKobo,
         bankCode: bank.code,
         bankLabel: bank.label,
         mode: 'LIVE',
@@ -373,15 +396,15 @@ export async function initializeUssdBankCharge(params: {
 
   const sandboxSig = crypto
     .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
-    .update(`${paymentReference}:${order.total_kobo}`)
+    .update(`${paymentReference}:${totalKobo}`)
     .digest('hex');
 
-  const nairaTotal = `N${Math.round(order.total_kobo / 100).toLocaleString('en-NG')}`;
+  const nairaTotal = `N${Math.round(totalKobo / 100).toLocaleString('en-NG')}`;
   return {
     provider: 'FLUTTERWAVE',
     reference: paymentReference,
     orderNumber: order.order_number,
-    amountKobo: order.total_kobo,
+    amountKobo: totalKobo,
     bankCode: bank.code,
     bankLabel: bank.label,
     mode: 'SANDBOX',
@@ -391,7 +414,7 @@ export async function initializeUssdBankCharge(params: {
   };
 }
 
-export function verifyAndProcessPaymentWebhook(params: {
+export async function verifyAndProcessPaymentWebhook(params: {
   provider: 'FLUTTERWAVE' | 'PAYSTACK';
   eventId: string;
   reference: string;
@@ -400,10 +423,10 @@ export function verifyAndProcessPaymentWebhook(params: {
   status: 'successful' | 'failed';
   signatureHeader?: string;
   rawBody?: string;
-}): { idempotentDuplicate: boolean; orderStatus: string; paymentStatus: string } {
+  requestId?: string;
+}): Promise<{ idempotentDuplicate: boolean; orderStatus: string; paymentStatus: string }> {
   const secret = getWebhookSecret(params.provider);
 
-  // Verify signature: either real Flutterwave verif-hash / Paystack HMAC-SHA512 OR server-issued sandbox HMAC
   const expectedSandboxHmac = crypto
     .createHmac('sha256', secret)
     .update(`${params.reference}:${params.amountKobo}`)
@@ -421,30 +444,28 @@ export function verifyAndProcessPaymentWebhook(params: {
     throw new UnauthorizedError('Invalid payment webhook signature.');
   }
 
-  return withTransaction((db) => {
-    const duplicate = db
-      .prepare('SELECT id FROM payment_webhook_events WHERE event_id = ? LIMIT 1')
-      .get(params.eventId) as { id: string } | undefined;
+  const outcome = await withTransaction(async (tx) => {
+    const duplicate = await tx.queryOne<{ id: string }>(
+      'SELECT id FROM payment_webhook_events WHERE event_id = $1 LIMIT 1',
+      [params.eventId],
+    );
 
-    const order = db
-      .prepare(
-        `SELECT o.id, o.order_number, o.customer_id, o.total_kobo, o.status, o.payment_status, b.organisation_id, b.name as business_name
-         FROM orders o
-         JOIN businesses b ON b.id = o.business_id
-         WHERE o.payment_reference = ? LIMIT 1`,
-      )
-      .get(params.reference) as
-      | {
-          id: string;
-          order_number: string;
-          customer_id: string;
-          total_kobo: number;
-          status: string;
-          payment_status: string;
-          organisation_id: string;
-          business_name: string;
-        }
-      | undefined;
+    const order = await tx.queryOne<{
+      id: string;
+      order_number: string;
+      customer_id: string;
+      total_kobo: number;
+      status: string;
+      payment_status: string;
+      organisation_id: string;
+      business_name: string;
+    }>(
+      `SELECT o.id, o.order_number, o.customer_id, o.total_kobo, o.status, o.payment_status, b.organisation_id, b.name AS business_name
+       FROM orders o
+       JOIN businesses b ON b.id = o.business_id
+       WHERE o.payment_reference = $1 LIMIT 1`,
+      [params.reference],
+    );
 
     if (!order) throw new NotFoundError('Referenced order not found.');
 
@@ -453,115 +474,166 @@ export function verifyAndProcessPaymentWebhook(params: {
         idempotentDuplicate: true,
         orderStatus: order.status,
         paymentStatus: order.payment_status,
+        staffIds: [] as string[],
+        order,
       };
     }
 
+    const totalKobo = toInt(order.total_kobo);
     const nowIso = new Date().toISOString();
-    db.prepare(
+    await tx.execute(
       `INSERT INTO payment_webhook_events (id, provider, event_id, reference, payload_json, verified, processed_at)
-       VALUES (?, ?, ?, ?, ?, 1, ?)`,
-    ).run(
-      crypto.randomUUID(),
-      params.provider,
-      params.eventId,
-      params.reference,
-      JSON.stringify({ reference: params.reference, amountKobo: params.amountKobo, status: params.status }),
-      nowIso,
+       VALUES ($1, $2, $3, $4, $5::jsonb, TRUE, $6)`,
+      [
+        crypto.randomUUID(),
+        params.provider,
+        params.eventId,
+        params.reference,
+        JSON.stringify({ reference: params.reference, amountKobo: params.amountKobo, status: params.status }),
+        nowIso,
+      ],
     );
 
-    // Server amount verification check
-    if (params.status === 'successful' && params.amountKobo < order.total_kobo) {
+    if (params.status === 'successful' && params.amountKobo < totalKobo) {
       throw new ConflictError('Webhook amount does not match server-calculated order total.');
     }
 
     if (params.status === 'successful') {
-      db.prepare("UPDATE payments SET status = 'PAID', gateway_transaction_id = ?, updated_at = ? WHERE order_id = ?").run(
-        params.gatewayTransactionId,
+      await tx.execute(
+        "UPDATE payments SET status = 'PAID', gateway_transaction_id = $1, updated_at = $2 WHERE order_id = $3",
+        [params.gatewayTransactionId, nowIso, order.id],
+      );
+      await tx.execute("UPDATE orders SET payment_status = 'PAID', updated_at = $1 WHERE id = $2", [
         nowIso,
         order.id,
+      ]);
+      await tx.execute(
+        'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+        [
+          crypto.randomUUID(),
+          order.id,
+          order.status,
+          `Payment verified by ${params.provider} webhook (${params.gatewayTransactionId}).`,
+          'Payment Gateway',
+          nowIso,
+        ],
       );
-      db.prepare("UPDATE orders SET payment_status = 'PAID', updated_at = ? WHERE id = ?").run(nowIso, order.id);
-      db.prepare(
-        'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(
-        crypto.randomUUID(),
-        order.id,
-        order.status,
-        `Payment verified by ${params.provider} webhook (${params.gatewayTransactionId}).`,
-        'Payment Gateway',
-        nowIso,
+
+      const staffRes = await tx.query<{ user_id: string }>(
+        'SELECT user_id FROM organisation_memberships WHERE organisation_id = $1',
+        [order.organisation_id],
       );
 
-      const staff = db
-        .prepare('SELECT user_id FROM organisation_memberships WHERE organisation_id = ?')
-        .all(order.organisation_id) as { user_id: string }[];
-      for (const m of staff) {
-        createNotificationSafe({
-          userId: m.user_id,
-          title: `Paid order ${order.order_number}`,
-          message: `Verified payment received. Ready for team review and acceptance.`,
-          category: 'ORDER',
-        });
-      }
-      createNotificationSafe({
-        userId: order.customer_id,
-        title: `Payment confirmed for ${order.order_number}`,
-        message: `Lovely! Your order is in — ${order.business_name} has received it.`,
-        category: 'ORDER',
-      });
-
-      trackAnalyticsEvent('payment_verified', 'CUSTOMER', {
-        provider: params.provider,
-        amountKobo: order.total_kobo,
-      });
-
-      return { idempotentDuplicate: false, orderStatus: order.status, paymentStatus: 'PAID' };
+      return {
+        idempotentDuplicate: false,
+        orderStatus: order.status,
+        paymentStatus: 'PAID',
+        staffIds: staffRes.rows.map((s) => s.user_id),
+        order,
+      };
     }
 
-    db.prepare("UPDATE payments SET status = 'FAILED', updated_at = ? WHERE order_id = ?").run(nowIso, order.id);
-    db.prepare("UPDATE orders SET payment_status = 'FAILED', status = 'PAYMENT_FAILED', updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE payments SET status = 'FAILED', updated_at = $1 WHERE order_id = $2", [nowIso, order.id]);
+    await tx.execute("UPDATE orders SET payment_status = 'FAILED', status = 'PAYMENT_FAILED', updated_at = $1 WHERE id = $2", [
       nowIso,
       order.id,
-    );
-    return { idempotentDuplicate: false, orderStatus: 'PAYMENT_FAILED', paymentStatus: 'FAILED' };
+    ]);
+    return {
+      idempotentDuplicate: false,
+      orderStatus: 'PAYMENT_FAILED',
+      paymentStatus: 'FAILED',
+      staffIds: [] as string[],
+      order,
+    };
   });
+
+  if (!outcome.idempotentDuplicate && outcome.paymentStatus === 'PAID') {
+    for (const userId of outcome.staffIds) {
+      await createNotificationSafe({
+        userId,
+        title: `Paid order ${outcome.order.order_number}`,
+        message: 'Verified payment received. Ready for team review and acceptance.',
+        category: 'ORDER',
+      });
+    }
+    await createNotificationSafe({
+      userId: outcome.order.customer_id,
+      title: `Payment confirmed for ${outcome.order.order_number}`,
+      message: `Lovely! Your order is in — ${outcome.order.business_name} has received it.`,
+      category: 'ORDER',
+    });
+
+    await trackAnalyticsEvent('payment_verified', 'CUSTOMER', {
+      provider: params.provider,
+      amountKobo: toInt(outcome.order.total_kobo),
+    });
+
+    await recordAuditLogSafe({
+      actorId: outcome.order.customer_id,
+      actorRole: 'SYSTEM',
+      action: 'PAYMENT_CONFIRMED',
+      entityType: 'ORDER',
+      entityId: outcome.order.id,
+      requestId: params.requestId,
+      details: `Payment confirmed via ${params.provider} for ${outcome.order.order_number}`,
+      metadata: { provider: params.provider, reference: params.reference },
+    });
+  }
+
+  return {
+    idempotentDuplicate: outcome.idempotentDuplicate,
+    orderStatus: outcome.orderStatus,
+    paymentStatus: outcome.paymentStatus,
+  };
 }
 
-export function refundOrderPayment(actor: AuthUser, orderId: string, reason: string): { status: string } {
+export async function refundOrderPayment(
+  actor: AuthUser,
+  orderId: string,
+  reason: string,
+  requestId?: string,
+): Promise<{ status: string }> {
   const nowIso = new Date().toISOString();
-  return withTransaction((db) => {
-    const order = db
-      .prepare('SELECT id, order_number, customer_id, payment_status FROM orders WHERE id = ? LIMIT 1')
-      .get(orderId) as { id: string; order_number: string; customer_id: string; payment_status: string } | undefined;
-    if (!order) throw new NotFoundError('Order not found.');
-    if (order.payment_status !== 'PAID') {
+  const order = await withTransaction(async (tx) => {
+    const found = await tx.queryOne<{
+      id: string;
+      order_number: string;
+      customer_id: string;
+      payment_status: string;
+    }>('SELECT id, order_number, customer_id, payment_status FROM orders WHERE id = $1 LIMIT 1', [orderId]);
+    if (!found) throw new NotFoundError('Order not found.');
+    if (found.payment_status !== 'PAID') {
       throw new ConflictError('Only paid orders can be refunded.');
     }
 
-    db.prepare("UPDATE payments SET status = 'REFUNDED', updated_at = ? WHERE order_id = ?").run(nowIso, orderId);
-    db.prepare("UPDATE orders SET payment_status = 'REFUNDED', status = 'CANCELLED', updated_at = ? WHERE id = ?").run(
+    await tx.execute("UPDATE payments SET status = 'REFUNDED', updated_at = $1 WHERE order_id = $2", [
       nowIso,
       orderId,
-    );
-    db.prepare(
-      'INSERT INTO audit_logs (id, actor_id, actor_email, actor_role, action, entity_type, entity_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      crypto.randomUUID(),
-      actor.id,
-      actor.email,
-      actor.role,
-      'PAYMENT_REFUNDED',
-      'ORDER',
-      orderId,
-      reason,
+    ]);
+    await tx.execute("UPDATE orders SET payment_status = 'REFUNDED', status = 'CANCELLED', updated_at = $1 WHERE id = $2", [
       nowIso,
+      orderId,
+    ]);
+    await recordAuditLogSafe(
+      {
+        actor,
+        action: 'PAYMENT_REFUNDED',
+        entityType: 'ORDER',
+        entityId: orderId,
+        requestId,
+        details: reason,
+      },
+      tx,
     );
-    createNotificationSafe({
-      userId: order.customer_id,
-      title: `Refund processed for ${order.order_number}`,
-      message: reason,
-      category: 'ORDER',
-    });
-    return { status: 'REFUNDED' };
+    return found;
   });
+
+  await createNotificationSafe({
+    userId: order.customer_id,
+    title: `Refund processed for ${order.order_number}`,
+    message: reason,
+    category: 'ORDER',
+  });
+
+  return { status: 'REFUNDED' };
 }

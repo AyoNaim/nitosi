@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { asyncHandler } from '../middleware/errorHandler';
 import { rateLimit } from '../middleware/rateLimit';
 import { createPurchaseIntentSchema } from '../../shared/validation';
 import {
@@ -11,10 +12,12 @@ export const purchaseIntentRouter = Router();
 
 const intentLimiter = rateLimit({ keyPrefix: 'intent', windowMs: 60_000, maxRequests: 60 });
 
-purchaseIntentRouter.post('/', intentLimiter, (req, res, next) => {
-  try {
+purchaseIntentRouter.post(
+  '/',
+  intentLimiter,
+  asyncHandler(async (req, res) => {
     const input = createPurchaseIntentSchema.parse(req.body);
-    const intent = createPurchaseIntent(
+    const intent = await createPurchaseIntent(
       {
         intentType: input.intentType,
         returnRoute: input.returnRoute,
@@ -48,25 +51,23 @@ purchaseIntentRouter.post('/', intentLimiter, (req, res, next) => {
       req.authUser,
     );
     res.status(201).json({ intent });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-purchaseIntentRouter.get('/:id/revalidate', intentLimiter, (req, res, next) => {
-  try {
-    const result = revalidatePurchaseIntent(String(req.params.id), req.authUser);
+purchaseIntentRouter.get(
+  '/:id/revalidate',
+  intentLimiter,
+  asyncHandler(async (req, res) => {
+    const result = await revalidatePurchaseIntent(String(req.params.id), req.authUser);
     res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-purchaseIntentRouter.post('/:id/refresh', intentLimiter, (req, res, next) => {
-  try {
-    const result = refreshExpiredPurchaseIntent(String(req.params.id), req.authUser);
+purchaseIntentRouter.post(
+  '/:id/refresh',
+  intentLimiter,
+  asyncHandler(async (req, res) => {
+    const result = await refreshExpiredPurchaseIntent(String(req.params.id), req.authUser);
     res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);

@@ -3,21 +3,51 @@ import { useAuthStore } from '../stores/authStore';
 export class ApiClientError extends Error {
   status: number;
   code: string;
+  requestId?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, requestId?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
   }
+}
+
+const PUBLIC_AUTH_SUBMISSION_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/register-merchant',
+  '/api/auth/admin/claim',
+  '/api/auth/google/exchange',
+]);
+
+function generateClientRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function shouldExpireSessionOn401(path: string): boolean {
+  const cleanPath = path.split('?')[0] || path;
+  if (PUBLIC_AUTH_SUBMISSION_PATHS.has(cleanPath)) {
+    return false;
+  }
+  const state = useAuthStore.getState();
+  return state.authStatus === 'AUTHENTICATED' && state.user !== null;
 }
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {},
+  options: RequestInit & { timeoutMs?: number } = {},
 ): Promise<T> {
+  const { timeoutMs = 25_000, ...fetchOptions } = options;
   const token = useAuthStore.getState().token;
-  const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && options.body) {
+  const headers = new Headers(fetchOptions.headers || {});
+  const requestId = headers.get('X-Request-Id') || generateClientRequestId();
+  headers.set('X-Request-Id', requestId);
+
+  if (!headers.has('Content-Type') && fetchOptions.body) {
     headers.set('Content-Type', 'application/json');
   }
   if (!headers.has('X-Requested-With')) {
@@ -27,12 +57,41 @@ export async function apiFetch<T>(
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(path, {
-    ...options,
-    credentials: 'include',
-    headers,
-  });
+  let abortController: AbortController | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let signal = fetchOptions.signal;
 
+  if (!signal && typeof AbortController !== 'undefined' && timeoutMs > 0) {
+    abortController = new AbortController();
+    signal = abortController.signal;
+    timerId = setTimeout(() => abortController?.abort(), timeoutMs);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...fetchOptions,
+      signal,
+      credentials: 'include',
+      headers,
+    });
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    throw new ApiClientError(
+      0,
+      isAbort ? 'TIMEOUT_ERROR' : 'NETWORK_ERROR',
+      isAbort
+        ? 'Request timed out. Your current session remains intact; please try again.'
+        : 'Network connection error. Please check your connection and try again.',
+      requestId,
+    );
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+
+  const responseRequestId = res.headers?.get?.('X-Request-Id') || requestId;
   const text = await res.text();
   let data: unknown = null;
   if (text) {
@@ -44,15 +103,17 @@ export async function apiFetch<T>(
   }
 
   if (!res.ok) {
-    if (res.status === 401 && useAuthStore.getState().user !== null) {
-      useAuthStore.getState().forceClearSession();
+    const errObj = (data as { error?: { code?: string; message?: string; requestId?: string } })?.error;
+    const message = errObj?.message || `Request failed with status ${res.status}`;
+    const errReqId = errObj?.requestId || responseRequestId;
+
+    // Only transition active sessions to SESSION_EXPIRED when server explicitly rejects
+    // an authenticated request with HTTP 401. Never clear session on 5xx, 403, or network failures.
+    if (res.status === 401 && shouldExpireSessionOn401(path)) {
+      useAuthStore.getState().markSessionExpired(message);
     }
-    const errObj = (data as { error?: { code?: string; message?: string } })?.error;
-    throw new ApiClientError(
-      res.status,
-      errObj?.code || 'REQUEST_FAILED',
-      errObj?.message || `Request failed with status ${res.status}`,
-    );
+
+    throw new ApiClientError(res.status, errObj?.code || 'REQUEST_FAILED', message, errReqId);
   }
 
   return data as T;
@@ -64,12 +125,14 @@ export function uploadBinaryWithProgress<T>(
   onProgress?: (percent: number) => void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+    const requestId = generateClientRequestId();
     const xhr = new XMLHttpRequest();
     xhr.open('POST', path, true);
     xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
     xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.setRequestHeader('X-Request-Id', requestId);
 
     const token = useAuthStore.getState().token;
     if (token) {
@@ -99,21 +162,30 @@ export function uploadBinaryWithProgress<T>(
         return;
       }
 
-      if (xhr.status === 401 && useAuthStore.getState().user !== null) {
-        useAuthStore.getState().forceClearSession();
+      const errObj = (data as { error?: { code?: string; message?: string; requestId?: string } })?.error;
+      const message = errObj?.message || `Upload failed with status ${xhr.status}`;
+      if (xhr.status === 401 && shouldExpireSessionOn401(path)) {
+        useAuthStore.getState().markSessionExpired(message);
       }
-      const errObj = (data as { error?: { code?: string; message?: string } })?.error;
       reject(
         new ApiClientError(
           xhr.status || 500,
           errObj?.code || 'UPLOAD_FAILED',
-          errObj?.message || `Upload failed with status ${xhr.status}`,
+          message,
+          errObj?.requestId || requestId,
         ),
       );
     };
 
     xhr.onerror = () => {
-      reject(new ApiClientError(0, 'NETWORK_ERROR', 'Network error while uploading photograph. Please try again.'));
+      reject(
+        new ApiClientError(
+          0,
+          'NETWORK_ERROR',
+          'Network error while uploading photograph. Please try again.',
+          requestId,
+        ),
+      );
     };
 
     xhr.send(file);

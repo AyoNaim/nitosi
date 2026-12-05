@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, withTransaction } from '../db/client';
+import { getDb, toBool, toInt, toIso, toIsoOrNull, withTransaction } from '../db/client';
 import type {
   AuthUser,
   AvailabilityConfidence,
@@ -13,21 +13,30 @@ import { ConflictError, ForbiddenError, NotFoundError } from '../middleware/erro
 import { createNotificationSafe, expireOverdueEnquiries } from './jobScheduler';
 import { trackAnalyticsEvent } from './analyticsService';
 
-function getConfiguredExpiryMinutes(): number {
+async function getConfiguredExpiryMinutes(): Promise<number> {
   const db = getDb();
-  const row = db
-    .prepare("SELECT value FROM system_configurations WHERE key = 'enquiry_expiry_minutes' LIMIT 1")
-    .get() as { value: string } | undefined;
+  const row = await db.queryOne<{ value: string }>(
+    "SELECT value FROM system_configurations WHERE key = 'enquiry_expiry_minutes' LIMIT 1",
+  );
   const parsed = row ? Number(row.value) : 120;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 120;
 }
 
-function hydrateEnquiries(rows: Record<string, unknown>[]): AvailabilityEnquiryRecord[] {
+async function hydrateEnquiries(rows: Record<string, unknown>[]): Promise<AvailabilityEnquiryRecord[]> {
+  if (rows.length === 0) return [];
   const db = getDb();
-  const respStmt = db.prepare('SELECT * FROM enquiry_responses WHERE enquiry_id = ? LIMIT 1');
+  const enquiryIds = rows.map((r) => String(r.id));
+  const respRes = await db.query(
+    'SELECT * FROM enquiry_responses WHERE enquiry_id = ANY($1::text[])',
+    [enquiryIds],
+  );
+  const respMap = new Map<string, Record<string, unknown>>();
+  for (const r of respRes.rows) {
+    respMap.set(String(r.enquiry_id), r);
+  }
 
   return rows.map((r) => {
-    const respRow = respStmt.get(String(r.id)) as Record<string, unknown> | undefined;
+    const respRow = respMap.get(String(r.id));
     const response: EnquiryResponseRecord | null = respRow
       ? {
           id: String(respRow.id),
@@ -35,11 +44,14 @@ function hydrateEnquiries(rows: Record<string, unknown>[]): AvailabilityEnquiryR
           responderName: String(respRow.responder_name),
           statusSet: respRow.status_set as EnquiryStatus,
           availabilityConfidence: respRow.availability_confidence as AvailabilityConfidence,
-          quotedPriceKobo: respRow.quoted_price_kobo !== null ? Number(respRow.quoted_price_kobo) : null,
+          quotedPriceKobo:
+            respRow.quoted_price_kobo !== null && respRow.quoted_price_kobo !== undefined
+              ? toInt(respRow.quoted_price_kobo)
+              : null,
           collectionReadyText: respRow.collection_ready_text ? String(respRow.collection_ready_text) : null,
-          eligibleForLocalDelivery: Number(respRow.eligible_for_local_delivery) === 1,
+          eligibleForLocalDelivery: toBool(respRow.eligible_for_local_delivery),
           pharmacistNote: String(respRow.pharmacist_note),
-          createdAt: String(respRow.created_at),
+          createdAt: toIso(respRow.created_at),
         }
       : null;
 
@@ -56,20 +68,20 @@ function hydrateEnquiries(rows: Record<string, unknown>[]): AvailabilityEnquiryR
       businessArea: String(r.business_area),
       pharmacyProductId: r.pharmacy_product_id ? String(r.pharmacy_product_id) : null,
       requestedQuery: String(r.requested_query),
-      quantityRequested: Number(r.quantity_requested),
+      quantityRequested: toInt(r.quantity_requested),
       customerNote: String(r.customer_note || ''),
       fulfilmentPreference: r.fulfilment_preference as FulfilmentMethod,
       status: r.status as EnquiryStatus,
-      expiresAt: String(r.expires_at),
-      respondedAt: r.responded_at ? String(r.responded_at) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
+      expiresAt: toIso(r.expires_at),
+      respondedAt: toIsoOrNull(r.responded_at),
+      createdAt: toIso(r.created_at),
+      updatedAt: toIso(r.updated_at),
       response,
     };
   });
 }
 
-export function createAvailabilityEnquiry(
+export async function createAvailabilityEnquiry(
   customer: AuthUser,
   input: {
     businessId: string;
@@ -79,20 +91,25 @@ export function createAvailabilityEnquiry(
     customerNote: string;
     fulfilmentPreference: FulfilmentMethod;
   },
-): AvailabilityEnquiryRecord {
-  const expiryMins = getConfiguredExpiryMinutes();
+): Promise<AvailabilityEnquiryRecord> {
+  const expiryMins = await getConfiguredExpiryMinutes();
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresAtIso = new Date(now.getTime() + expiryMins * 60 * 1000).toISOString();
   const id = crypto.randomUUID();
   const referenceCode = `ENQ-OSG-${crypto.randomInt(1000, 9999)}`;
 
-  const created = withTransaction((db) => {
-    const biz = db
-      .prepare("SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = ? AND type = 'PHARMACY' LIMIT 1")
-      .get(input.businessId) as
-      | { id: string; name: string; organisation_id: string; type: string; verification_status: string }
-      | undefined;
+  const { createdRow, staffIds } = await withTransaction(async (tx) => {
+    const biz = await tx.queryOne<{
+      id: string;
+      name: string;
+      organisation_id: string;
+      type: string;
+      verification_status: string;
+    }>(
+      "SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = $1 AND type = 'PHARMACY' LIMIT 1",
+      [input.businessId],
+    );
 
     if (!biz) {
       throw new NotFoundError('Participating pharmacy not found.');
@@ -102,105 +119,105 @@ export function createAvailabilityEnquiry(
     }
 
     if (input.pharmacyProductId) {
-      const prod = db
-        .prepare('SELECT id FROM pharmacy_products WHERE id = ? AND business_id = ? LIMIT 1')
-        .get(input.pharmacyProductId, biz.id);
+      const prod = await tx.queryOne('SELECT id FROM pharmacy_products WHERE id = $1 AND business_id = $2 LIMIT 1', [
+        input.pharmacyProductId,
+        biz.id,
+      ]);
       if (!prod) {
         throw new NotFoundError('Referenced pharmacy product does not belong to this pharmacy.');
       }
     }
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO availability_enquiries (
         id, reference_code, customer_id, business_id, pharmacy_product_id,
         requested_query, quantity_requested, customer_note, fulfilment_preference,
         status, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
-    ).run(
-      id,
-      referenceCode,
-      customer.id,
-      biz.id,
-      input.pharmacyProductId ?? null,
-      input.requestedQuery,
-      input.quantityRequested,
-      input.customerNote,
-      input.fulfilmentPreference,
-      expiresAtIso,
-      nowIso,
-      nowIso,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING', $10, $11, $12)`,
+      [
+        id,
+        referenceCode,
+        customer.id,
+        biz.id,
+        input.pharmacyProductId ?? null,
+        input.requestedQuery,
+        input.quantityRequested,
+        input.customerNote,
+        input.fulfilmentPreference,
+        expiresAtIso,
+        nowIso,
+        nowIso,
+      ],
     );
 
-    const row = db
-      .prepare(
-        `SELECT e.*, u.full_name as customer_name, u.phone as customer_phone,
-                b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-         FROM availability_enquiries e
-         JOIN users u ON u.id = e.customer_id
-         JOIN businesses b ON b.id = e.business_id
-         WHERE e.id = ?`,
-      )
-      .get(id) as Record<string, unknown>;
+    const row = (await tx.queryOne(
+      `SELECT e.*, u.full_name AS customer_name, u.phone AS customer_phone,
+              b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+       FROM availability_enquiries e
+       JOIN users u ON u.id = e.customer_id
+       JOIN businesses b ON b.id = e.business_id
+       WHERE e.id = $1`,
+      [id],
+    ))!;
 
-    const staff = db
-      .prepare('SELECT user_id FROM organisation_memberships WHERE organisation_id = ?')
-      .all(biz.organisation_id) as { user_id: string }[];
+    const staffRes = await tx.query<{ user_id: string }>(
+      'SELECT user_id FROM organisation_memberships WHERE organisation_id = $1',
+      [biz.organisation_id],
+    );
 
-    for (const member of staff) {
-      createNotificationSafe({
-        userId: member.user_id,
-        title: `New enquiry ${referenceCode}`,
-        message: `A customer submitted an availability enquiry (${input.fulfilmentPreference.toLowerCase()}).`,
-        category: 'ENQUIRY',
-      });
-    }
-
-    return hydrateEnquiries([row])[0];
+    return { createdRow: row, staffIds: staffRes.rows.map((s) => s.user_id) };
   });
 
-  trackAnalyticsEvent('enquiry_submitted', customer.role, {
+  for (const userId of staffIds) {
+    await createNotificationSafe({
+      userId,
+      title: `New enquiry ${referenceCode}`,
+      message: `A customer submitted an availability enquiry (${input.fulfilmentPreference.toLowerCase()}).`,
+      category: 'ENQUIRY',
+    });
+  }
+
+  await trackAnalyticsEvent('enquiry_submitted', customer.role, {
     fulfilmentPreference: input.fulfilmentPreference,
     businessId: input.businessId,
   });
 
-  return created;
+  return (await hydrateEnquiries([createdRow]))[0];
 }
 
-export function listCustomerEnquiries(customerId: string): AvailabilityEnquiryRecord[] {
-  expireOverdueEnquiries();
+export async function listCustomerEnquiries(customerId: string): Promise<AvailabilityEnquiryRecord[]> {
+  await expireOverdueEnquiries();
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT e.*, u.full_name as customer_name, u.phone as customer_phone,
-              b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-       FROM availability_enquiries e
-       JOIN users u ON u.id = e.customer_id
-       JOIN businesses b ON b.id = e.business_id
-       WHERE e.customer_id = ?
-       ORDER BY e.created_at DESC`,
-    )
-    .all(customerId) as Record<string, unknown>[];
-  return hydrateEnquiries(rows);
+  const rowsRes = await db.query(
+    `SELECT e.*, u.full_name AS customer_name, u.phone AS customer_phone,
+            b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+     FROM availability_enquiries e
+     JOIN users u ON u.id = e.customer_id
+     JOIN businesses b ON b.id = e.business_id
+     WHERE e.customer_id = $1
+     ORDER BY e.created_at DESC`,
+    [customerId],
+  );
+  return hydrateEnquiries(rowsRes.rows);
 }
 
-export function listMerchantEnquiries(organisationId: string): AvailabilityEnquiryRecord[] {
-  expireOverdueEnquiries();
+export async function listMerchantEnquiries(organisationId: string): Promise<AvailabilityEnquiryRecord[]> {
+  await expireOverdueEnquiries();
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT e.*, u.full_name as customer_name, u.phone as customer_phone,
-              b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-       FROM availability_enquiries e
-       JOIN users u ON u.id = e.customer_id
-       JOIN businesses b ON b.id = e.business_id
-       WHERE b.organisation_id = ?
-       ORDER BY CASE WHEN e.status = 'PENDING' THEN 0 ELSE 1 END, e.created_at DESC`,
-    )
-    .all(organisationId) as Record<string, unknown>[];
-  return hydrateEnquiries(rows);
+  const rowsRes = await db.query(
+    `SELECT e.*, u.full_name AS customer_name, u.phone AS customer_phone,
+            b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+     FROM availability_enquiries e
+     JOIN users u ON u.id = e.customer_id
+     JOIN businesses b ON b.id = e.business_id
+     WHERE b.organisation_id = $1
+     ORDER BY CASE WHEN e.status = 'PENDING' THEN 0 ELSE 1 END, e.created_at DESC`,
+    [organisationId],
+  );
+  return hydrateEnquiries(rowsRes.rows);
 }
 
-export function respondToEnquiry(
+export async function respondToEnquiry(
   merchantUser: AuthUser,
   organisationId: string,
   enquiryId: string,
@@ -211,19 +228,26 @@ export function respondToEnquiry(
     eligibleForLocalDelivery: boolean;
     pharmacistNote: string;
   },
-): AvailabilityEnquiryRecord {
-  expireOverdueEnquiries();
+): Promise<AvailabilityEnquiryRecord> {
+  await expireOverdueEnquiries();
   const nowIso = new Date().toISOString();
 
-  const updated = withTransaction((db) => {
-    const row = db
-      .prepare(
-        `SELECT e.*, b.organisation_id, b.name as business_name
-         FROM availability_enquiries e
-         JOIN businesses b ON b.id = e.business_id
-         WHERE e.id = ? LIMIT 1`,
-      )
-      .get(enquiryId) as { id: string; status: EnquiryStatus; customer_id: string; reference_code: string; organisation_id: string; business_name: string; pharmacy_product_id: string | null } | undefined;
+  const { fullRow, notifyCustomerId, referenceCode, businessName } = await withTransaction(async (tx) => {
+    const row = await tx.queryOne<{
+      id: string;
+      status: EnquiryStatus;
+      customer_id: string;
+      reference_code: string;
+      organisation_id: string;
+      business_name: string;
+      pharmacy_product_id: string | null;
+    }>(
+      `SELECT e.*, b.organisation_id, b.name AS business_name
+       FROM availability_enquiries e
+       JOIN businesses b ON b.id = e.business_id
+       WHERE e.id = $1 LIMIT 1`,
+      [enquiryId],
+    );
 
     if (!row) {
       throw new NotFoundError('Availability enquiry not found.');
@@ -245,18 +269,19 @@ export function respondToEnquiry(
     const quotedPriceKobo =
       typeof input.quotedPriceNaira === 'number' ? Math.round(input.quotedPriceNaira * 100) : null;
 
-    db.prepare(
+    await tx.execute(
       `UPDATE availability_enquiries
-       SET status = ?, responded_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(input.status, nowIso, nowIso, enquiryId);
+       SET status = $1, responded_at = $2, updated_at = $3
+       WHERE id = $4`,
+      [input.status, nowIso, nowIso, enquiryId],
+    );
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO enquiry_responses (
         id, enquiry_id, responder_user_id, responder_name, status_set,
         availability_confidence, quoted_price_kobo, collection_ready_text,
         eligible_for_local_delivery, pharmacist_note, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
       ON CONFLICT(enquiry_id) DO UPDATE SET
         responder_user_id = excluded.responder_user_id,
         responder_name = excluded.responder_name,
@@ -267,78 +292,90 @@ export function respondToEnquiry(
         eligible_for_local_delivery = excluded.eligible_for_local_delivery,
         pharmacist_note = excluded.pharmacist_note,
         created_at = excluded.created_at`,
-    ).run(
-      crypto.randomUUID(),
-      enquiryId,
-      merchantUser.id,
-      merchantUser.fullName,
-      input.status,
-      confidence,
-      quotedPriceKobo,
-      input.collectionReadyText,
-      input.eligibleForLocalDelivery ? 1 : 0,
-      input.pharmacistNote,
-      nowIso,
+      [
+        crypto.randomUUID(),
+        enquiryId,
+        merchantUser.id,
+        merchantUser.fullName,
+        input.status,
+        confidence,
+        quotedPriceKobo,
+        input.collectionReadyText,
+        Boolean(input.eligibleForLocalDelivery),
+        input.pharmacistNote,
+        nowIso,
+      ],
     );
 
     if (row.pharmacy_product_id && (input.status === 'CONFIRMED_AVAILABLE' || input.status === 'UNAVAILABLE')) {
-      db.prepare(
+      await tx.execute(
         `UPDATE pharmacy_products
-         SET availability_confidence = ?, last_confirmed_at = ?, updated_at = ?
-         WHERE id = ?`,
-      ).run(confidence, nowIso, nowIso, row.pharmacy_product_id);
+         SET availability_confidence = $1, last_confirmed_at = $2, updated_at = $3
+         WHERE id = $4`,
+        [confidence, nowIso, nowIso, row.pharmacy_product_id],
+      );
     }
 
-    createNotificationSafe({
-      userId: row.customer_id,
-      title: `Pharmacy update on ${row.reference_code}`,
-      message: `${row.business_name} marked your enquiry as ${input.status.replace('_', ' ').toLowerCase()}.`,
-      category: 'ENQUIRY',
-    });
+    const updatedRow = (await tx.queryOne(
+      `SELECT e.*, u.full_name AS customer_name, u.phone AS customer_phone,
+              b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+       FROM availability_enquiries e
+       JOIN users u ON u.id = e.customer_id
+       JOIN businesses b ON b.id = e.business_id
+       WHERE e.id = $1`,
+      [enquiryId],
+    ))!;
 
-    const fullRow = db
-      .prepare(
-        `SELECT e.*, u.full_name as customer_name, u.phone as customer_phone,
-                b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-         FROM availability_enquiries e
-         JOIN users u ON u.id = e.customer_id
-         JOIN businesses b ON b.id = e.business_id
-         WHERE e.id = ?`,
-      )
-      .get(enquiryId) as Record<string, unknown>;
-
-    return hydrateEnquiries([fullRow])[0];
+    return {
+      fullRow: updatedRow,
+      notifyCustomerId: row.customer_id,
+      referenceCode: row.reference_code,
+      businessName: row.business_name,
+    };
   });
 
-  trackAnalyticsEvent('enquiry_responded', merchantUser.role, {
+  await createNotificationSafe({
+    userId: notifyCustomerId,
+    title: `Pharmacy update on ${referenceCode}`,
+    message: `${businessName} marked your enquiry as ${input.status.replace('_', ' ').toLowerCase()}.`,
+    category: 'ENQUIRY',
+  });
+
+  await trackAnalyticsEvent('enquiry_responded', merchantUser.role, {
     status: input.status,
   });
 
-  return updated;
+  return (await hydrateEnquiries([fullRow]))[0];
 }
 
-export function cancelCustomerEnquiry(customerId: string, enquiryId: string): AvailabilityEnquiryRecord {
+export async function cancelCustomerEnquiry(
+  customerId: string,
+  enquiryId: string,
+): Promise<AvailabilityEnquiryRecord> {
   const nowIso = new Date().toISOString();
-  return withTransaction((db) => {
-    const existing = db
-      .prepare('SELECT id, customer_id, status FROM availability_enquiries WHERE id = ? LIMIT 1')
-      .get(enquiryId) as { id: string; customer_id: string; status: EnquiryStatus } | undefined;
+  const fullRow = await withTransaction(async (tx) => {
+    const existing = await tx.queryOne<{ id: string; customer_id: string; status: EnquiryStatus }>(
+      'SELECT id, customer_id, status FROM availability_enquiries WHERE id = $1 LIMIT 1',
+      [enquiryId],
+    );
     if (!existing) throw new NotFoundError('Enquiry not found.');
     if (existing.customer_id !== customerId) throw new ForbiddenError('Not authorised to cancel this enquiry.');
     if (!canTransitionEnquiry(existing.status, 'CANCELLED')) {
       throw new ConflictError(`Cannot cancel enquiry in ${existing.status} state.`);
     }
-    db.prepare("UPDATE availability_enquiries SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(nowIso, enquiryId);
-    const fullRow = db
-      .prepare(
-        `SELECT e.*, u.full_name as customer_name, u.phone as customer_phone,
-                b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-         FROM availability_enquiries e
-         JOIN users u ON u.id = e.customer_id
-         JOIN businesses b ON b.id = e.business_id
-         WHERE e.id = ?`,
-      )
-      .get(enquiryId) as Record<string, unknown>;
-    return hydrateEnquiries([fullRow])[0];
+    await tx.execute("UPDATE availability_enquiries SET status = 'CANCELLED', updated_at = $1 WHERE id = $2", [
+      nowIso,
+      enquiryId,
+    ]);
+    return (await tx.queryOne(
+      `SELECT e.*, u.full_name AS customer_name, u.phone AS customer_phone,
+              b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+       FROM availability_enquiries e
+       JOIN users u ON u.id = e.customer_id
+       JOIN businesses b ON b.id = e.business_id
+       WHERE e.id = $1`,
+      [enquiryId],
+    ))!;
   });
+  return (await hydrateEnquiries([fullRow]))[0];
 }

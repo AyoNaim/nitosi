@@ -1,0 +1,346 @@
+import crypto from 'node:crypto';
+import { AppError } from '../middleware/errorHandler';
+
+export type AppEnvironment = 'production' | 'preview' | 'development' | 'test';
+
+const DEV_TEST_FALLBACK_SESSION_SECRET = crypto
+  .createHash('sha256')
+  .update('nitosi-local-dev-and-test-session-secret-v1')
+  .digest('hex');
+
+const KNOWN_PLACEHOLDERS = new Set([
+  'my_session_secret',
+  'changeme',
+  'secret',
+  'replace_me',
+  'replace-with-session-secret',
+  'dev-secret',
+  'test-secret',
+  'my_gemini_api_key',
+  'my_app_url',
+]);
+
+export class EnvConfigurationError extends AppError {
+  readonly missingOrInvalidKeys: string[];
+
+  constructor(message: string, keys: string[] = []) {
+    super(500, 'SERVER_CONFIGURATION_ERROR', message);
+    this.missingOrInvalidKeys = keys;
+  }
+}
+
+export function getAppEnvironment(): AppEnvironment {
+  if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+    return 'test';
+  }
+  const vercelEnv = process.env.VERCEL_ENV?.trim().toLowerCase();
+  if (vercelEnv === 'production') {
+    return 'production';
+  }
+  if (vercelEnv === 'preview') {
+    return 'preview';
+  }
+  if (process.env.NODE_ENV?.trim().toLowerCase() === 'production') {
+    return 'production';
+  }
+  return 'development';
+}
+
+export function isProductionLikeRuntime(): boolean {
+  const env = getAppEnvironment();
+  return env === 'production' || env === 'preview';
+}
+
+export function isStrictProductionRuntime(): boolean {
+  return getAppEnvironment() === 'production';
+}
+
+function isPlaceholder(value: string): boolean {
+  return KNOWN_PLACEHOLDERS.has(value.trim().toLowerCase());
+}
+
+export function validateSessionSecretValue(secret: string | undefined, strict: boolean): string | null {
+  const trimmed = secret?.trim() || '';
+  if (!trimmed) {
+    if (strict) {
+      throw new EnvConfigurationError(
+        'Missing SESSION_SECRET environment variable. Generate a strong secret (e.g. `openssl rand -hex 32`) and set it in Vercel before starting the application.',
+        ['SESSION_SECRET'],
+      );
+    }
+    return null;
+  }
+
+  if (isPlaceholder(trimmed)) {
+    throw new EnvConfigurationError(
+      'Invalid SESSION_SECRET configuration: placeholder values are not permitted.',
+      ['SESSION_SECRET'],
+    );
+  }
+
+  if (strict && trimmed.length < 32) {
+    throw new EnvConfigurationError(
+      'Invalid SESSION_SECRET configuration: must be at least 32 characters long in production/preview environments.',
+      ['SESSION_SECRET'],
+    );
+  }
+
+  return trimmed;
+}
+
+export function getRequiredSessionSecret(): string {
+  const strict = isProductionLikeRuntime();
+  const configured = validateSessionSecretValue(process.env.SESSION_SECRET, strict);
+  if (configured) {
+    return configured;
+  }
+  // Only reachable in local development or Vitest test suites when SESSION_SECRET is omitted.
+  return DEV_TEST_FALLBACK_SESSION_SECRET;
+}
+
+export interface DatabaseConnectionConfig {
+  connectionString: string;
+  directConnectionString?: string;
+  ssl: boolean | { rejectUnauthorized: boolean };
+  maxPoolSize: number;
+  idleTimeoutMillis: number;
+  connectionTimeoutMillis: number;
+}
+
+function isLocalhostPostgresUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export function validatePostgresUrl(rawUrl: string | undefined, varName: string): string {
+  const trimmed = rawUrl?.trim() || '';
+  if (!trimmed) {
+    throw new EnvConfigurationError(
+      `Missing ${varName} environment variable. Provide a Supabase PostgreSQL connection string (postgresql://...).`,
+      [varName],
+    );
+  }
+  if (/sqlite|\.sqlite|file:/i.test(trimmed)) {
+    throw new EnvConfigurationError(
+      `Invalid ${varName} configuration: SQLite connection strings are not permitted in PostgreSQL runtime.`,
+      [varName],
+    );
+  }
+  if (!/^postgres(ql)?:\/\//i.test(trimmed)) {
+    throw new EnvConfigurationError(
+      `Invalid ${varName} configuration: connection URL must begin with postgres:// or postgresql://.`,
+      [varName],
+    );
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname) {
+      throw new Error('Missing database host');
+    }
+  } catch {
+    throw new EnvConfigurationError(`Invalid ${varName} configuration: malformed PostgreSQL URL.`, [varName]);
+  }
+  return trimmed;
+}
+
+export function getDatabaseConnectionConfig(overrideUrl?: string): DatabaseConnectionConfig {
+  const connectionString = validatePostgresUrl(
+    overrideUrl ?? process.env.DATABASE_URL,
+    overrideUrl ? 'DATABASE_URL' : 'DATABASE_URL',
+  );
+  const directRaw = process.env.DIRECT_DATABASE_URL?.trim();
+  const directConnectionString = directRaw ? validatePostgresUrl(directRaw, 'DIRECT_DATABASE_URL') : undefined;
+
+  const isLocal = isLocalhostPostgresUrl(connectionString);
+  const sslModeParam = (() => {
+    try {
+      return new URL(connectionString).searchParams.get('sslmode')?.toLowerCase() || '';
+    } catch {
+      return '';
+    }
+  })();
+
+  let ssl: boolean | { rejectUnauthorized: boolean } = false;
+  if (sslModeParam === 'disable') {
+    ssl = false;
+  } else if (!isLocal || sslModeParam === 'require' || sslModeParam === 'verify-full' || sslModeParam === 'no-verify') {
+    // Supabase Supavisor / direct PG uses SSL; rejectUnauthorized defaults to false unless CA verification is explicitly configured
+    // via NODE_EXTRA_CA_CERTS or PGSSLROOTCERT, avoiding TLS breakage on Supabase pooled hosts inside Vercel lambdas.
+    const strictVerify = process.env.PGSSL_REJECT_UNAUTHORIZED === 'true' || sslModeParam === 'verify-full';
+    ssl = { rejectUnauthorized: strictVerify };
+  }
+
+  const isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME);
+  return {
+    connectionString,
+    directConnectionString,
+    ssl,
+    maxPoolSize: isServerless ? 5 : 10,
+    idleTimeoutMillis: isServerless ? 10_000 : 30_000,
+    connectionTimeoutMillis: 8_000,
+  };
+}
+
+export function getAppBaseUrl(): string | null {
+  const explicit = process.env.APP_URL?.trim();
+  if (explicit && !isPlaceholder(explicit)) {
+    return explicit.replace(/\/+$/, '');
+  }
+  const vercelUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() || process.env.VERCEL_URL?.trim();
+  if (vercelUrl) {
+    const withScheme = /^https?:\/\//i.test(vercelUrl) ? vercelUrl : `https://${vercelUrl}`;
+    return withScheme.replace(/\/+$/, '');
+  }
+  if (!isProductionLikeRuntime()) {
+    return 'http://localhost:3000';
+  }
+  return null;
+}
+
+export function getAllowedCorsOrigins(): string[] {
+  const origins = new Set<string>();
+  const rawList = process.env.ALLOWED_CORS_ORIGINS?.trim();
+  if (rawList) {
+    for (const part of rawList.split(',')) {
+      const candidate = part.trim().replace(/\/+$/, '');
+      if (candidate && candidate !== '*') {
+        try {
+          origins.add(new URL(candidate).origin);
+        } catch {
+          throw new EnvConfigurationError(
+            `Invalid ALLOWED_CORS_ORIGINS entry (${candidate}). Must be a valid URL origin without wildcards.`,
+            ['ALLOWED_CORS_ORIGINS'],
+          );
+        }
+      }
+    }
+  }
+
+  const appUrl = getAppBaseUrl();
+  if (appUrl) {
+    try {
+      origins.add(new URL(appUrl).origin);
+    } catch {
+      // Handled when APP_URL is validated
+    }
+  }
+
+  if (process.env.VERCEL_URL?.trim()) {
+    try {
+      origins.add(new URL(`https://${process.env.VERCEL_URL.trim()}`).origin);
+    } catch {
+      // Ignore invalid platform var
+    }
+  }
+  if (process.env.VERCEL_BRANCH_URL?.trim()) {
+    try {
+      origins.add(new URL(`https://${process.env.VERCEL_BRANCH_URL.trim()}`).origin);
+    } catch {
+      // Ignore
+    }
+  }
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()) {
+    try {
+      origins.add(new URL(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`).origin);
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (!isProductionLikeRuntime()) {
+    origins.add('http://localhost:3000');
+    origins.add('http://127.0.0.1:3000');
+    origins.add('http://localhost:5173');
+  }
+
+  return Array.from(origins);
+}
+
+export interface ServerEnvValidationResult {
+  environment: AppEnvironment;
+  hasDatabaseUrl: boolean;
+  hasGoogleOAuth: boolean;
+  appBaseUrl: string | null;
+  allowedOrigins: string[];
+}
+
+export function validateServerEnv(options?: { requireDatabase?: boolean }): ServerEnvValidationResult {
+  const environment = getAppEnvironment();
+  const isProdOrPreview = environment === 'production' || environment === 'preview';
+  const requireDb = options?.requireDatabase ?? isProdOrPreview;
+
+  // 1. Validate SESSION_SECRET (strictly mandatory in Vercel Preview & Production)
+  validateSessionSecretValue(process.env.SESSION_SECRET, isProdOrPreview);
+
+  // 2. Validate DATABASE_URL (strictly mandatory in Vercel Preview & Production, or when explicitly required)
+  let hasDatabaseUrl = Boolean(process.env.DATABASE_URL?.trim());
+  if (requireDb || hasDatabaseUrl) {
+    validatePostgresUrl(process.env.DATABASE_URL, 'DATABASE_URL');
+    hasDatabaseUrl = true;
+  }
+  if (process.env.DIRECT_DATABASE_URL?.trim()) {
+    validatePostgresUrl(process.env.DIRECT_DATABASE_URL, 'DIRECT_DATABASE_URL');
+  }
+
+  // 3. Validate APP_URL if explicitly provided
+  const rawAppUrl = process.env.APP_URL?.trim();
+  if (rawAppUrl && !isPlaceholder(rawAppUrl)) {
+    try {
+      const parsed = new URL(rawAppUrl);
+      if (environment === 'production' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+        throw new EnvConfigurationError(
+          'Invalid APP_URL configuration: localhost URLs are not allowed in production.',
+          ['APP_URL'],
+        );
+      }
+    } catch (err) {
+      if (err instanceof EnvConfigurationError) throw err;
+      throw new EnvConfigurationError('Invalid APP_URL configuration: must be a valid http(s) URL.', ['APP_URL']);
+    }
+  }
+
+  // 4. Validate Google OAuth pairing and callback URI
+  const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+  const googleRedirectUri = process.env.GOOGLE_REDIRECT_URI?.trim() || '';
+  if ((googleClientId && !googleClientSecret) || (!googleClientId && googleClientSecret)) {
+    throw new EnvConfigurationError(
+      'Incomplete Google OAuth configuration: both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together.',
+      ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+    );
+  }
+  if (googleRedirectUri) {
+    try {
+      const parsed = new URL(googleRedirectUri);
+      if (environment === 'production' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+        throw new EnvConfigurationError(
+          'Invalid GOOGLE_REDIRECT_URI configuration: localhost redirect URI is not allowed in production.',
+          ['GOOGLE_REDIRECT_URI'],
+        );
+      }
+      if (environment === 'production' && parsed.protocol !== 'https:') {
+        throw new EnvConfigurationError(
+          'Invalid GOOGLE_REDIRECT_URI configuration: HTTPS is required in production.',
+          ['GOOGLE_REDIRECT_URI'],
+        );
+      }
+    } catch (err) {
+      if (err instanceof EnvConfigurationError) throw err;
+      throw new EnvConfigurationError('Invalid GOOGLE_REDIRECT_URI configuration: malformed URL.', ['GOOGLE_REDIRECT_URI']);
+    }
+  }
+
+  const allowedOrigins = getAllowedCorsOrigins();
+
+  return {
+    environment,
+    hasDatabaseUrl,
+    hasGoogleOAuth: Boolean(googleClientId && googleClientSecret),
+    appBaseUrl: getAppBaseUrl(),
+    allowedOrigins,
+  };
+}

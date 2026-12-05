@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
+import { asyncHandler } from '../middleware/errorHandler';
 import { rateLimit } from '../middleware/rateLimit';
 import {
   initializeOrderPayment,
@@ -16,15 +17,16 @@ const initSchema = z.object({
   paymentProvider: z.enum(['FLUTTERWAVE', 'PAYSTACK']).optional(),
 });
 
-paymentRouter.post('/initialize', requireAuth, paymentLimiter, async (req, res, next) => {
-  try {
+paymentRouter.post(
+  '/initialize',
+  requireAuth,
+  paymentLimiter,
+  asyncHandler(async (req, res) => {
     const { orderId, paymentProvider } = initSchema.parse(req.body);
-    const result = await initializeOrderPayment(req.authUser!, orderId, paymentProvider);
+    const result = await initializeOrderPayment(req.authUser!, orderId, paymentProvider, req.requestId);
     res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
 const webhookSchema = z.object({
   provider: z.enum(['FLUTTERWAVE', 'PAYSTACK']).default('FLUTTERWAVE'),
@@ -35,8 +37,10 @@ const webhookSchema = z.object({
   status: z.enum(['successful', 'failed']),
 });
 
-paymentRouter.post('/webhook', paymentLimiter, (req, res, next) => {
-  try {
+paymentRouter.post(
+  '/webhook',
+  paymentLimiter,
+  asyncHandler(async (req, res) => {
     const body = webhookSchema.parse(req.body);
     const signatureHeader =
       (req.headers['verif-hash'] as string | undefined) ||
@@ -45,7 +49,7 @@ paymentRouter.post('/webhook', paymentLimiter, (req, res, next) => {
 
     const rawBody = (req as unknown as { rawBody?: string }).rawBody;
 
-    const result = verifyAndProcessPaymentWebhook({
+    const result = await verifyAndProcessPaymentWebhook({
       provider: body.provider,
       eventId: body.eventId,
       reference: body.reference,
@@ -54,10 +58,9 @@ paymentRouter.post('/webhook', paymentLimiter, (req, res, next) => {
       status: body.status,
       signatureHeader,
       rawBody,
+      requestId: req.requestId,
     });
 
     res.json(result);
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);

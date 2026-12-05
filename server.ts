@@ -3,17 +3,29 @@ import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
-import { getDb } from './src/server/db/client';
+import { isProductionLikeRuntime, validateServerEnv } from './src/server/config/env';
+import { closeDb, setTestDb } from './src/server/db/client';
 import { runMigrations } from './src/server/db/migrations';
 import { seedInitialData } from './src/server/db/seed';
-import { startBackgroundScheduler } from './src/server/services/jobScheduler';
+import { startBackgroundScheduler, stopBackgroundScheduler } from './src/server/services/jobScheduler';
 import { logGoogleOAuthStartupDiagnostics } from './src/server/services/googleAuthService';
 import { createApiApp } from './src/server/app';
 
 async function bootstrap() {
-  const db = getDb();
-  runMigrations(db);
-  seedInitialData(db);
+  validateServerEnv({
+    requireDatabase: isProductionLikeRuntime() || Boolean(process.env.DATABASE_URL?.trim()),
+  });
+
+  if (!isProductionLikeRuntime() && !process.env.DATABASE_URL?.trim()) {
+    const { createLocalDevPgExecutor } = await import('./src/server/db/localDevPg');
+    const devPgDir = path.resolve(process.cwd(), '.data', 'pglite');
+    const localPg = await createLocalDevPgExecutor(devPgDir);
+    setTestDb(localPg);
+    console.info(`[Nitosi Dev] DATABASE_URL not set; initialized local PostgreSQL (PGlite) at ${devPgDir}`);
+  }
+
+  await runMigrations();
+  await seedInitialData();
   logGoogleOAuthStartupDiagnostics();
   startBackgroundScheduler();
 
@@ -49,9 +61,21 @@ async function bootstrap() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Nitosi server listening on http://0.0.0.0:${port}`);
   });
+
+  const shutdown = async () => {
+    stopBackgroundScheduler();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    await closeDb();
+    process.exit(0);
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 bootstrap().catch((err) => {

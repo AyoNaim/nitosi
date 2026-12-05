@@ -1,4 +1,5 @@
 import express, { Router } from 'express';
+import { getAppEnvironment } from '../config/env';
 import { rateLimit } from '../middleware/rateLimit';
 import {
   formatAfricasTalkingResponse,
@@ -6,7 +7,7 @@ import {
   verifyAfricasTalkingRequest,
 } from '../services/ussd/africasTalkingAdapter';
 import { handleUssdCallback } from '../services/ussd/ussdCommerceService';
-import { ForbiddenError, UnauthorizedError } from '../middleware/errorHandler';
+import { asyncHandler, ForbiddenError, UnauthorizedError } from '../middleware/errorHandler';
 
 export const ussdRouter = Router();
 
@@ -39,9 +40,11 @@ ussdRouter.post('/callback', ussdLimiter, async (req, res) => {
 });
 
 // Non-production local simulator helper using the exact same USSD engine
-if (process.env.NODE_ENV !== 'production') {
-  ussdRouter.post('/sandbox-simulate', ussdLimiter, async (req, res, next) => {
-    try {
+if (getAppEnvironment() !== 'production') {
+  ussdRouter.post(
+    '/sandbox-simulate',
+    ussdLimiter,
+    asyncHandler(async (req, res) => {
       const parsed = parseAfricasTalkingCallback((req.body || {}) as Record<string, unknown>);
       const result = await handleUssdCallback(parsed);
       res.json({
@@ -51,8 +54,6 @@ if (process.env.NODE_ENV !== 'production') {
         sessionId: result.sessionId,
         orderId: result.orderId || null,
       });
-    } catch (err) {
-      next(err);
-    }
-  });
+    }),
+  );
 }

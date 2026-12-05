@@ -1,7 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { getDb, type DbExecutor } from '../db/client';
 import { AppError } from '../middleware/errorHandler';
 
 export const MAX_VERIFICATION_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -13,24 +11,6 @@ const EXT_BY_MIME: Record<string, string> = {
   'image/png': 'png',
   'image/webp': 'webp',
 };
-
-/**
- * Resolves private storage directory outside `public/` so verification
- * photographs are never directly accessible via static URLs.
- */
-export function getVerificationStorageDir(): string {
-  const envDir = process.env.NITOSI_UPLOAD_DIR?.trim();
-  const baseDir = envDir
-    ? path.resolve(envDir)
-    : process.env.VERCEL || process.env.VERCEL_ENV
-      ? path.join(os.tmpdir(), 'nitosi-verification-uploads')
-      : path.resolve(process.cwd(), '.data', 'verification-uploads');
-
-  if (!fs.existsSync(baseDir)) {
-    fs.mkdirSync(baseDir, { recursive: true });
-  }
-  return baseDir;
-}
 
 /**
  * Verifies real image format from file magic bytes rather than trusting filename or headers alone.
@@ -68,20 +48,7 @@ export function detectImageMimeFromMagicBytes(buf: Buffer): 'image/jpeg' | 'imag
   return null;
 }
 
-function resolveContainedStoragePath(storageKey: string): string {
-  const safeKey = path.basename(storageKey);
-  if (!safeKey || safeKey !== storageKey || !/^[a-zA-Z0-9._-]+$/.test(safeKey)) {
-    throw new AppError(400, 'INVALID_STORAGE_KEY', 'Invalid verification image key.');
-  }
-  const baseDir = getVerificationStorageDir();
-  const resolved = path.resolve(baseDir, safeKey);
-  if (!resolved.startsWith(baseDir + path.sep)) {
-    throw new AppError(400, 'INVALID_STORAGE_PATH', 'Invalid verification image path.');
-  }
-  return resolved;
-}
-
-export function saveVerificationImage(params: {
+export function validateVerificationImageBuffer(params: {
   buffer: Buffer;
   declaredMimeType?: string;
 }): {
@@ -124,8 +91,6 @@ export function saveVerificationImage(params: {
 
   const ext = EXT_BY_MIME[detectedMime];
   const storageKey = `${crypto.randomUUID()}.${ext}`;
-  const fullPath = resolveContainedStoragePath(storageKey);
-  fs.writeFileSync(fullPath, params.buffer);
 
   return {
     storageKey,
@@ -134,22 +99,39 @@ export function saveVerificationImage(params: {
   };
 }
 
-export function readVerificationImage(storageKey: string): Buffer | null {
-  try {
-    const fullPath = resolveContainedStoragePath(storageKey);
-    if (!fs.existsSync(fullPath)) return null;
-    return fs.readFileSync(fullPath);
-  } catch {
-    return null;
-  }
+export async function saveVerificationImageBlob(
+  params: {
+    storageKey: string;
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+    buffer: Buffer;
+  },
+  executor?: DbExecutor,
+): Promise<void> {
+  const db = executor ?? getDb();
+  await db.execute(
+    `INSERT INTO business_verification_photo_blobs (storage_key, mime_type, size_bytes, data, created_at)
+     VALUES ($1, $2, $3, $4, NOW())`,
+    [params.storageKey, params.mimeType, params.buffer.length, params.buffer],
+  );
 }
 
-export function deleteVerificationImage(storageKey: string): void {
+export async function readVerificationImage(storageKey: string, executor?: DbExecutor): Promise<Buffer | null> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(storageKey)) {
+    return null;
+  }
+  const db = executor ?? getDb();
+  const row = await db.queryOne<{ data: Buffer | Uint8Array }>(
+    'SELECT data FROM business_verification_photo_blobs WHERE storage_key = $1',
+    [storageKey],
+  );
+  if (!row || !row.data) return null;
+  return Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+}
+
+export async function deleteVerificationImage(storageKey: string, executor?: DbExecutor): Promise<void> {
   try {
-    const fullPath = resolveContainedStoragePath(storageKey);
-    if (fs.existsSync(fullPath)) {
-      fs.unlinkSync(fullPath);
-    }
+    const db = executor ?? getDb();
+    await db.execute('DELETE FROM business_verification_photo_blobs WHERE storage_key = $1', [storageKey]);
   } catch {
     // Best-effort cleanup
   }

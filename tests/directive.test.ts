@@ -1,14 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { InfiniteQueryObserver, QueryClient } from '@tanstack/react-query';
 import { setTestDb, closeDb, getDb } from '../src/server/db/client';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import { createApiApp } from '../src/server/app';
+import { createTestPgDb } from './helpers/pgTestDb';
 import type {
   AuthUser,
   BusinessSummary,
@@ -30,8 +27,6 @@ const VALID_JPEG_HEADER = Buffer.from([
 
 let server: http.Server;
 let baseUrl: string;
-let tempUploadDir: string;
-let prevUploadDir: string | undefined;
 
 interface ApiResult<T> {
   status: number;
@@ -130,14 +125,10 @@ async function uploadPhoto(
 }
 
 beforeAll(async () => {
-  prevUploadDir = process.env.NITOSI_UPLOAD_DIR;
-  tempUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nitosi-directive-uploads-'));
-  process.env.NITOSI_UPLOAD_DIR = tempUploadDir;
-
-  const memDb = new DatabaseSync(':memory:');
-  setTestDb(memDb);
-  runMigrations(memDb);
-  seedInitialData(memDb);
+  const pgDb = await createTestPgDb();
+  setTestDb(pgDb);
+  await runMigrations(pgDb);
+  await seedInitialData(pgDb);
 
   const app = createApiApp();
   await new Promise<void>((resolve) => {
@@ -151,10 +142,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  closeDb();
-  if (prevUploadDir === undefined) delete process.env.NITOSI_UPLOAD_DIR;
-  else process.env.NITOSI_UPLOAD_DIR = prevUploadDir;
-  fs.rmSync(tempUploadDir, { recursive: true, force: true });
+  await closeDb();
 });
 
 describe('Principal Directive: Account Exclusivity, Verification & Automatic Discovery', () => {
@@ -310,10 +298,10 @@ describe('Principal Directive: Account Exclusivity, Verification & Automatic Dis
 
     // 9. Expired session row in DB fails cleanly
     const db = getDb();
-    db.prepare('UPDATE user_sessions SET expires_at = ? WHERE user_id = ?').run(
+    await db.execute('UPDATE user_sessions SET expires_at = $1 WHERE user_id = $2', [
       new Date(Date.now() - 60_000).toISOString(),
       bizReg.data.user.id,
-    );
+    ]);
     const expiredSession = await reqJson<{ authenticated: boolean }>('/api/auth/session', {
       cookie: bizReg.cookiePair!,
     });
@@ -393,7 +381,7 @@ describe('Principal Directive: Account Exclusivity, Verification & Automatic Dis
     });
     expect(tooLarge.status).toBe(413);
 
-    // 4. Valid PNG upload succeeds, persists privately outside public/, leaks no server paths
+    // 4. Valid PNG upload succeeds, persists privately in PostgreSQL BYTEA storage, leaks no server paths
     const pngUpload = await uploadPhoto(VALID_1X1_PNG, {
       token: merchantToken,
       contentType: 'image/png',
@@ -402,8 +390,11 @@ describe('Principal Directive: Account Exclusivity, Verification & Automatic Dis
     expect(pngUpload.status).toBe(201);
     const photo1 = pngUpload.data.photo!;
     expect(photo1.id).toBeTruthy();
-    expect(JSON.stringify(photo1)).not.toContain(tempUploadDir);
-    expect(fs.readdirSync(tempUploadDir).length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(photo1)).not.toContain('verification-uploads');
+    const blobCountRow = await getDb().queryOne<{ c: number }>(
+      'SELECT COUNT(*)::int AS c FROM business_verification_photo_blobs',
+    );
+    expect(blobCountRow?.c).toBeGreaterThanOrEqual(1);
 
     // 5. Private verification photograph access is strictly enforced
     const custLogin = await reqJson<{ token: string }>('/api/auth/login', {
@@ -433,6 +424,8 @@ describe('Principal Directive: Account Exclusivity, Verification & Automatic Dis
     });
     expect(ownerPhotoRes.status).toBe(200);
     expect(ownerPhotoRes.headers.get('cache-control')).toContain('private');
+    const returnedBytes = Buffer.from(await ownerPhotoRes.arrayBuffer());
+    expect(returnedBytes.equals(VALID_1X1_PNG)).toBe(true);
 
     // 6. Incomplete verification submission (no photos) is rejected
     const missingPhotoSubmit = await reqJson('/api/merchant/verification', {

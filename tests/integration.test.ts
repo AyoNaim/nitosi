@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { setTestDb, closeDb, getDb } from '../src/server/db/client';
+import { createTestPgDb } from './helpers/pgTestDb';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import { createApiApp } from '../src/server/app';
@@ -30,10 +30,10 @@ async function reqJson<T>(
 }
 
 beforeAll(async () => {
-  const memDb = new DatabaseSync(':memory:');
-  setTestDb(memDb);
-  runMigrations(memDb);
-  seedInitialData(memDb);
+  const pgDb = await createTestPgDb();
+  setTestDb(pgDb);
+  await runMigrations(pgDb);
+  await seedInitialData(pgDb);
 
   const app = createApiApp();
   await new Promise<void>((resolve) => {
@@ -47,7 +47,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  closeDb();
+  await closeDb();
 });
 
 describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Security', () => {
@@ -160,18 +160,19 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
       },
     });
     const db = getDb();
-    db.prepare('UPDATE availability_enquiries SET expires_at = ? WHERE id = ?').run(
+    await db.execute('UPDATE availability_enquiries SET expires_at = $1 WHERE id = $2', [
       new Date(Date.now() - 60_000).toISOString(),
       enqRes.data.enquiry.id,
-    );
+    ]);
 
-    const expired = expireOverdueEnquiries();
+    const expired = await expireOverdueEnquiries();
     expect(expired).toBeGreaterThanOrEqual(1);
 
-    const row = db
-      .prepare('SELECT status FROM availability_enquiries WHERE id = ?')
-      .get(enqRes.data.enquiry.id) as { status: string };
-    expect(row.status).toBe('EXPIRED');
+    const row = await db.queryOne<{ status: string }>(
+      'SELECT status FROM availability_enquiries WHERE id = $1',
+      [enqRes.data.enquiry.id],
+    );
+    expect(row?.status).toBe('EXPIRED');
   });
 
   it('enforces PCN regulatory safety rules for pharmacy ordering and stock management', async () => {
@@ -244,10 +245,11 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
 
     // Confirm atomic stock decrement
     const afterStock = (
-      getDb().prepare('SELECT stock_quantity FROM pharmacy_products WHERE id = ?').get(rx.id) as {
-        stock_quantity: number;
-      }
-    ).stock_quantity;
+      await getDb().queryOne<{ stock_quantity: number }>(
+        'SELECT stock_quantity FROM pharmacy_products WHERE id = $1',
+        [rx.id],
+      )
+    )!.stock_quantity;
     expect(afterStock).toBe(initialStock - 1);
 
     // Pay via signed webhook
@@ -318,7 +320,7 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(dispatched.status).toBe(200);
 
     // 4. Eligible OTC item respects central feature gate when disabled
-    getDb().prepare("UPDATE system_configurations SET value = 'false' WHERE key = 'pharmacy_online_checkout_enabled'").run();
+    await getDb().execute("UPDATE system_configurations SET value = 'false' WHERE key = 'pharmacy_online_checkout_enabled'");
     const gatedAttempt = await reqJson('/api/orders', {
       method: 'POST',
       token: customerToken,
@@ -331,7 +333,7 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
       },
     });
     expect(gatedAttempt.status).toBe(403);
-    getDb().prepare("UPDATE system_configurations SET value = 'true' WHERE key = 'pharmacy_online_checkout_enabled'").run();
+    await getDb().execute("UPDATE system_configurations SET value = 'true' WHERE key = 'pharmacy_online_checkout_enabled'");
   });
 
   it('verifies restaurant pricing and idempotent webhook verification', async () => {
@@ -556,10 +558,10 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     const originalStock = otc.stockQuantity;
 
     // Simulate live merchant stock drop to 2 and price change while customer signs in
-    db.prepare('UPDATE pharmacy_products SET stock_quantity = 2, indicative_price_kobo = ? WHERE id = ?').run(
+    await db.execute('UPDATE pharmacy_products SET stock_quantity = 2, indicative_price_kobo = $1 WHERE id = $2', [
       originalPrice + 20000,
       otc.id,
-    );
+    ]);
 
     const revalRes = await reqJson<{
       validForCheckout: boolean;
@@ -576,10 +578,10 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(revalRes.data.revalidatedItems[0].liveUnitPriceKobo).toBe(originalPrice + 20000);
 
     // Simulate expired intent -> expired=true, then refresh restores validity
-    db.prepare('UPDATE purchase_intents SET expires_at = ? WHERE id = ?').run(
+    await db.execute('UPDATE purchase_intents SET expires_at = $1 WHERE id = $2', [
       new Date(Date.now() - 5 * 60_000).toISOString(),
       intentRes.data.intent.id,
-    );
+    ]);
     const expiredRes = await reqJson<{ expired: boolean; validForCheckout: boolean }>(
       `/api/purchase-intents/${intentRes.data.intent.id}/revalidate`,
       { token: customerToken },
@@ -628,10 +630,11 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(ord2.data.order.id).toBe(ord1.data.order.id);
 
     const afterDoubleStock = (
-      db.prepare('SELECT stock_quantity FROM pharmacy_products WHERE id = ?').get(otc.id) as {
-        stock_quantity: number;
-      }
-    ).stock_quantity;
+      await db.queryOne<{ stock_quantity: number }>(
+        'SELECT stock_quantity FROM pharmacy_products WHERE id = $1',
+        [otc.id],
+      )
+    )!.stock_quantity;
     expect(afterDoubleStock).toBe(1);
 
     // Revalidating consumed intent identifies alreadyCompletedOrder
@@ -642,11 +645,11 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(consumedRes.data.alreadyCompletedOrder?.id).toBe(ord1.data.order.id);
 
     // Restore original seed stock & price for clean DB state
-    db.prepare('UPDATE pharmacy_products SET stock_quantity = ?, indicative_price_kobo = ? WHERE id = ?').run(
+    await db.execute('UPDATE pharmacy_products SET stock_quantity = $1, indicative_price_kobo = $2 WHERE id = $3', [
       originalStock,
       originalPrice,
       otc.id,
-    );
+    ]);
   });
 
   it('recovers cleanly from failed payment on the same order and switches gateway', async () => {
@@ -845,10 +848,10 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
       expect(reuseExchange.status).toBe(401);
 
       const dupCount = (
-        getDb()
-          .prepare("SELECT COUNT(*) as c FROM users WHERE LOWER(email) = 'pharmacist@oluyolecare.ng'")
-          .get() as { c: number }
-      ).c;
+        await getDb().queryOne<{ c: number }>(
+          "SELECT COUNT(*)::int AS c FROM users WHERE LOWER(email) = 'pharmacist@oluyolecare.ng'",
+        )
+      )!.c;
       expect(dupCount).toBe(1);
 
       // 4. Brand-new Google user strictly receives CUSTOMER role and resumes saved intent

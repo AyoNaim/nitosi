@@ -21,6 +21,7 @@ import { MerchantPortalView } from './client/components/merchant/MerchantPortalV
 import { AdminOperationsView } from './client/components/admin/AdminOperationsView';
 import { ArchitectureView } from './client/components/docs/ArchitectureView';
 import { apiFetch, ApiClientError } from './client/lib/api';
+import { exchangeGoogleHandoffOnce, initializeAuthSessionOnce } from './client/lib/oauthClient';
 import { useAuthStore } from './client/stores/authStore';
 import { useCartStore, type CartEntry } from './client/stores/cartStore';
 import { useIntentStore } from './client/stores/intentStore';
@@ -187,8 +188,9 @@ function AppShell() {
   const [infoTopic, setInfoTopic] = useState<CustomerInfoTopic | null>(null);
 
   const user = useAuthStore((s) => s.user);
+  const authStatus = useAuthStore((s) => s.authStatus);
+  const sessionExpiredReason = useAuthStore((s) => s.sessionExpiredReason);
   const isHydrated = useAuthStore((s) => s.isHydrated);
-  const setSession = useAuthStore((s) => s.setSession);
   const setHydrated = useAuthStore((s) => s.setHydrated);
   const cartOpen = useCartStore((s) => s.isOpen);
   const restoreIntentCheckout = useCartStore((s) => s.restoreIntentCheckout);
@@ -234,12 +236,23 @@ function AppShell() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Scenario C: Authenticated users navigating to /login are redirected immediately to their dashboard preserving session
+  // Notify cleanly if a previously active session transitioned to SESSION_EXPIRED
   useEffect(() => {
-    if (isHydrated && user && route === 'login') {
+    if (authStatus === 'SESSION_EXPIRED' && sessionExpiredReason) {
+      pushToast({
+        title: 'Session expired',
+        detail: sessionExpiredReason,
+        tone: 'error',
+      });
+    }
+  }, [authStatus, sessionExpiredReason, pushToast]);
+
+  // Authenticated users navigating to /login are redirected immediately to their dashboard preserving session
+  useEffect(() => {
+    if (isHydrated && authStatus === 'AUTHENTICATED' && user && route === 'login') {
       navigate(getDashboardRouteForUser(user), { replace: true });
     }
-  }, [isHydrated, user, route, navigate]);
+  }, [isHydrated, authStatus, user, route, navigate]);
 
   const resumePendingIntent = useCallback(
     async (intentId: string) => {
@@ -379,19 +392,9 @@ function AppShell() {
     };
 
     const bootSessionAndOAuth = async () => {
-      try {
-        const sessionRes = await apiFetch<{ authenticated: boolean; user: AuthUser | null }>(
-          '/api/auth/session',
-        );
-        if (active && sessionRes.authenticated && sessionRes.user) {
-          setSession(null, sessionRes.user);
-        }
-      } catch {
-        // Ignore network failure cleanly; route remains unauthenticated
-      }
-
       if (googleCancelled) {
         cleanQueryParams();
+        await initializeAuthSessionOnce();
         const pending = useIntentStore.getState().pendingMeta;
         if (pending?.businessSlug && (view === 'business-detail' || pending.returnRoute === 'business-detail')) {
           setSelectedSlug(pending.businessSlug);
@@ -407,6 +410,7 @@ function AppShell() {
 
       if (googleError) {
         cleanQueryParams();
+        await initializeAuthSessionOnce();
         pushToast({
           title: 'Google sign-in unavailable',
           detail: googleError,
@@ -417,34 +421,28 @@ function AppShell() {
       }
 
       if (googleCode) {
+        // Immediately clean URL query parameters synchronously so refreshes or remounts cannot replay
         cleanQueryParams();
         try {
-          const data = await apiFetch<{
-            token: string;
-            user: AuthUser;
-            intentId: string | null;
-            returnRoute: SafeReturnRoute;
-            isNewAccount: boolean;
-            linkedExistingAccount: boolean;
-          }>('/api/auth/google/exchange', {
-            method: 'POST',
-            body: JSON.stringify({ code: googleCode }),
-          });
+          const data = await exchangeGoogleHandoffOnce(googleCode);
           if (!active) return;
-          setSession(data.token, data.user);
-          pushToast({
-            title: data.linkedExistingAccount
-              ? `Signed in & linked Google to ${data.user.fullName}`
-              : `Signed in as ${data.user.fullName}`,
-            tone: 'success',
-          });
+
+          if (!data.alreadyHandled && data.user) {
+            pushToast({
+              title: data.linkedExistingAccount
+                ? `Signed in & linked Google to ${data.user.fullName}`
+                : `Signed in as ${data.user.fullName}`,
+              tone: 'success',
+            });
+          }
+
           const pendingId =
             data.intentId || paramIntentId || useIntentStore.getState().pendingMeta?.intentId;
           if (pendingId) {
             await resumePendingIntent(pendingId);
-          } else if (data.user.role === 'MERCHANT_OWNER' || data.user.role === 'MERCHANT_STAFF') {
+          } else if (data.user && (data.user.role === 'MERCHANT_OWNER' || data.user.role === 'MERCHANT_STAFF')) {
             navigate('merchant', { replace: true });
-          } else if (data.user.role === 'ADMIN') {
+          } else if (data.user && data.user.role === 'ADMIN') {
             navigate('admin', { replace: true });
           } else if (data.returnRoute) {
             navigate(data.returnRoute, { replace: true });
@@ -455,9 +453,13 @@ function AppShell() {
             detail: err instanceof ApiClientError ? err.message : 'Unable to complete sign-in.',
             tone: 'error',
           });
+        } finally {
+          if (active) setHydrated(true);
         }
+        return;
       }
 
+      await initializeAuthSessionOnce();
       if (active) setHydrated(true);
     };
 
@@ -465,7 +467,7 @@ function AppShell() {
     return () => {
       active = false;
     };
-  }, [navigate, pushToast, resumePendingIntent, setHydrated, setSession]);
+  }, [navigate, pushToast, resumePendingIntent, setHydrated]);
 
   const openAuth = (tab: 'login' | 'register' | 'merchant' = 'login') => {
     setAuthModalTab(tab);
@@ -482,7 +484,9 @@ function AppShell() {
   };
 
   // Prevent auth flickering on protected or auth routes until initial session check finishes
-  const showAuthHydrationSkeleton = !isHydrated && AUTH_SENSITIVE_ROUTES.has(route);
+  const showAuthHydrationSkeleton =
+    (!isHydrated || authStatus === 'INITIALIZING' || authStatus === 'AUTHENTICATING') &&
+    AUTH_SENSITIVE_ROUTES.has(route);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#EDE9DF] text-[#22221F] pb-16 md:pb-0">
@@ -571,7 +575,7 @@ function AppShell() {
             {route === 'architecture' && <ArchitectureView />}
 
             {(route === 'login' || route === 'register' || route === 'register-merchant') && (
-              // Scenario C guard: if authenticated on /login, useEffect redirects immediately; avoid painting login form
+              // Guard: if authenticated on /login, useEffect redirects immediately; avoid painting login form
               user && route === 'login' ? (
                 <div className="mx-auto max-w-[540px] px-5 py-16 text-center text-xs text-[#45443F]">
                   Redirecting to your dashboard...

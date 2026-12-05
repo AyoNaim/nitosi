@@ -1,4 +1,4 @@
-import { getDb, withTransaction } from '../../db/client';
+import { getDb, toInt, withTransaction } from '../../db/client';
 import { calculateOrderTotalsKobo } from '../../../shared/stateMachines';
 import { OSOGBO_AREAS } from '../../../shared/validation';
 import { createOrder } from '../orderService';
@@ -24,6 +24,7 @@ import {
   parseSessionContext,
   recordUssdCallbackResponse,
   updateUssdSession,
+  type UssdSessionRow,
 } from './ussdSessionManager';
 
 const USSD_DELIVERY_AREAS = OSOGBO_AREAS.filter((a) => a !== 'All Osogbo');
@@ -51,32 +52,30 @@ function areaSelectionPrompt(): string {
   return `Select Osogbo delivery area:\n${lines}`;
 }
 
-function listCallerOrders(normalizedPhone: string): UssdOrderSummaryItem[] {
+async function listCallerOrders(normalizedPhone: string): Promise<UssdOrderSummaryItem[]> {
   const db = getDb();
-  const customerIds = findCustomerIdsByNormalizedPhone(db, normalizedPhone);
+  const customerIds = await findCustomerIdsByNormalizedPhone(db, normalizedPhone);
   if (customerIds.length === 0) return [];
 
-  const placeholders = customerIds.map(() => '?').join(',');
-  const rows = db
-    .prepare(
-      `SELECT o.id, o.order_number, o.status, o.payment_status, o.total_kobo,
-              o.fulfilment_method, o.delivery_area, o.delivery_address,
-              b.name as business_name
-       FROM orders o
-       JOIN businesses b ON b.id = o.business_id
-       WHERE o.customer_id IN (${placeholders})
-       ORDER BY o.created_at DESC
-       LIMIT 5`,
-    )
-    .all(...customerIds) as Record<string, unknown>[];
+  const res = await db.query<Record<string, unknown>>(
+    `SELECT o.id, o.order_number, o.status, o.payment_status, o.total_kobo,
+            o.fulfilment_method, o.delivery_area, o.delivery_address,
+            b.name AS business_name
+     FROM orders o
+     JOIN businesses b ON b.id = o.business_id
+     WHERE o.customer_id = ANY($1::text[])
+     ORDER BY o.created_at DESC
+     LIMIT 5`,
+    [customerIds],
+  );
 
-  return rows.map((r) => ({
+  return res.rows.map((r) => ({
     id: String(r.id),
     orderNumber: String(r.order_number),
     businessName: String(r.business_name),
     status: String(r.status),
     paymentStatus: String(r.payment_status),
-    totalKobo: Number(r.total_kobo),
+    totalKobo: toInt(r.total_kobo),
     fulfilmentMethod: String(r.fulfilment_method),
     deliveryArea: String(r.delivery_area),
     deliveryAddress: String(r.delivery_address),
@@ -123,13 +122,26 @@ function buildPharmacyConfirmationMessage(ctx: UssdSessionContext): string {
   return `${qty}x ${item.name} (${item.strengthOrPack})${rxLine}\n${placeLine}\nSubtotal: ${formatNairaShort(totals.subtotalKobo)}\nDelivery: ${formatNairaShort(totals.deliveryFeeKobo)} | Fee: ${formatNairaShort(totals.serviceFeeKobo)}\nTotal: ${formatNairaShort(totals.totalKobo)}\n1. Confirm order\n2. Cancel`;
 }
 
+type FinalizeFn = (
+  action: 'CON' | 'END',
+  message: string,
+  nextState: UssdMenuState,
+  nextContext: UssdSessionContext,
+  sessionDbId?: string,
+  orderId?: string | null,
+) => Promise<UssdActionResult>;
+
 export async function handleUssdCallback(
   reqData: NormalizedUssdRequest,
   options?: { fetchFn?: typeof fetch },
 ): Promise<UssdActionResult> {
   // 1. Check idempotent callback replay cache first
-  const cached = withTransaction((db) =>
-    getCachedUssdCallbackResponse(db, reqData.provider, reqData.sessionId, reqData.inputSeq, reqData.rawText),
+  const cached = await getCachedUssdCallbackResponse(
+    getDb(),
+    reqData.provider,
+    reqData.sessionId,
+    reqData.inputSeq,
+    reqData.rawText,
   );
   if (cached) {
     const action: 'CON' | 'END' = cached.startsWith('CON ') ? 'CON' : 'END';
@@ -143,27 +155,27 @@ export async function handleUssdCallback(
   }
 
   const db = getDb();
-  const existingSession = getUssdSession(db, reqData.provider, reqData.sessionId);
+  const existingSession = await getUssdSession(db, reqData.provider, reqData.sessionId);
 
-  const finalize = (
-    action: 'CON' | 'END',
-    message: string,
-    nextState: UssdMenuState,
-    nextContext: UssdSessionContext,
-    sessionDbId?: string,
-    orderId?: string | null,
-  ): UssdActionResult => {
+  const finalize: FinalizeFn = async (
+    action,
+    message,
+    nextState,
+    nextContext,
+    sessionDbId,
+    orderId,
+  ) => {
     const formattedBody = formatAfricasTalkingResponse(action, message);
-    withTransaction((txDb) => {
+    await withTransaction(async (txDb) => {
       if (sessionDbId) {
-        updateUssdSession(txDb, sessionDbId, {
+        await updateUssdSession(txDb, sessionDbId, {
           menuState: nextState,
           context: nextContext,
           lastInputSeq: reqData.inputSeq,
           orderId,
         });
       }
-      recordUssdCallbackResponse(
+      await recordUssdCallbackResponse(
         txDb,
         reqData.provider,
         reqData.sessionId,
@@ -186,7 +198,7 @@ export async function handleUssdCallback(
     if (reqData.inputSeq > 1) {
       const msg = 'Session could not be resumed. Please dial again to start a fresh Nitosi request.';
       const formattedBody = formatAfricasTalkingResponse('END', msg);
-      withTransaction((txDb) =>
+      await withTransaction((txDb) =>
         recordUssdCallbackResponse(
           txDb,
           reqData.provider,
@@ -199,7 +211,7 @@ export async function handleUssdCallback(
       return { action: 'END', message: msg, formattedBody, sessionId: reqData.sessionId };
     }
 
-    const created = withTransaction((txDb) =>
+    const created = await withTransaction((txDb) =>
       createUssdSession(txDb, {
         provider: reqData.provider,
         providerSessionId: reqData.sessionId,
@@ -232,7 +244,7 @@ export async function handleUssdCallback(
   }
 
   // 4. Ignore out-of-order / stale callback sequences safely
-  if (reqData.inputSeq < existingSession.last_input_seq) {
+  if (toInt(reqData.inputSeq) < toInt(existingSession.last_input_seq)) {
     const msg = 'Outdated menu step received. Please dial again to continue cleanly.';
     return finalize('END', msg, 'COMPLETED_END', parseSessionContext(existingSession.context_json), existingSession.id);
   }
@@ -241,16 +253,9 @@ export async function handleUssdCallback(
 }
 
 async function processSessionStep(
-  session: NonNullable<ReturnType<typeof getUssdSession>>,
+  session: UssdSessionRow,
   reqData: NormalizedUssdRequest,
-  finalize: (
-    action: 'CON' | 'END',
-    message: string,
-    nextState: UssdMenuState,
-    nextContext: UssdSessionContext,
-    sessionDbId?: string,
-    orderId?: string | null,
-  ) => UssdActionResult,
+  finalize: FinalizeFn,
   options?: { fetchFn?: typeof fetch },
 ): Promise<UssdActionResult> {
   const db = getDb();
@@ -265,14 +270,14 @@ async function processSessionStep(
           return finalize('CON', 'Enter food or kitchen name (e.g. Jollof, Iyan, Suya):\n0. Main menu', 'FOOD_SEARCH', {}, session.id);
         }
         if (input === '2') {
-          const checkoutOn = isPharmacyCheckoutEnabled();
+          const checkoutOn = await isPharmacyCheckoutEnabled();
           const notice = checkoutOn
             ? 'Enter medicine or pharmacy name (e.g. Paracetamol, Coartem):\n0. Main menu'
             : 'Notice: Online medicine checkout is paused. Search to send a free shelf enquiry (0. Back):';
           return finalize('CON', notice, 'PHARMACY_SEARCH', {}, session.id);
         }
         if (input === '3') {
-          const orders = listCallerOrders(reqData.phoneNumberNormalized);
+          const orders = await listCallerOrders(reqData.phoneNumberNormalized);
           if (orders.length === 0) {
             return finalize('END', 'No recent Nitosi orders found for your phone number.', 'COMPLETED_END', ctx, session.id);
           }
@@ -305,7 +310,7 @@ async function processSessionStep(
           return finalize('CON', 'Enter at least 2 letters for food or kitchen name (0. Menu):', 'FOOD_SEARCH', ctx, session.id);
         }
 
-        const results = universalSearch({
+        const results = await universalSearch({
           query: input,
           category: 'RESTAURANT',
           verifiedOnly: true,
@@ -403,11 +408,12 @@ async function processSessionStep(
           return finalize('CON', 'Reply 1 for Delivery, 2 for Self-pickup, or 0 for Menu:', 'FOOD_FULFILMENT', ctx, session.id);
         }
 
-        const existingIds = findCustomerIdsByNormalizedPhone(db, reqData.phoneNumberNormalized);
+        const existingIds = await findCustomerIdsByNormalizedPhone(db, reqData.phoneNumberNormalized);
         if (existingIds.length > 0) {
-          const userRow = db
-            .prepare('SELECT saved_address, default_area FROM users WHERE id = ? LIMIT 1')
-            .get(existingIds[0]) as { saved_address: string; default_area: string } | undefined;
+          const userRow = await db.queryOne<{ saved_address: string; default_area: string }>(
+            'SELECT saved_address, default_area FROM users WHERE id = $1 LIMIT 1',
+            [existingIds[0]],
+          );
           if (userRow?.saved_address && userRow.saved_address.trim().length >= 4) {
             const area = userRow.default_area || 'Oke-Fia';
             const addr = userRow.saved_address.trim();
@@ -483,10 +489,10 @@ async function processSessionStep(
         }
 
         try {
-          const customer = withTransaction((txDb) =>
+          const customer = await withTransaction((txDb) =>
             findOrCreateUssdCustomer(txDb, reqData.phoneNumberNormalized, ctx.deliveryArea || 'Oke-Fia'),
           );
-          const order = createOrder(customer, {
+          const order = await createOrder(customer, {
             businessId: selected.businessId,
             fulfilmentMethod: ctx.fulfilmentMethod || 'COLLECTION',
             deliveryArea: ctx.deliveryArea || 'Oke-Fia',
@@ -529,7 +535,7 @@ async function processSessionStep(
           return finalize('CON', 'Enter at least 2 letters for medicine or pharmacy name (0. Menu):', 'PHARMACY_SEARCH', ctx, session.id);
         }
 
-        const results = universalSearch({
+        const results = await universalSearch({
           query: input,
           category: 'PHARMACY',
           verifiedOnly: true,
@@ -599,24 +605,26 @@ async function processSessionStep(
         }
 
         const p = matches[idx];
-        // Live DB double-check for regulatory classification
-        const liveRow = db
-          .prepare('SELECT regulatory_classification, listing_status, availability_confidence, stock_quantity, indicative_price_kobo FROM pharmacy_products WHERE id = ? LIMIT 1')
-          .get(p.productId) as
-          | {
-              regulatory_classification: string;
-              listing_status: string;
-              availability_confidence: string;
-              stock_quantity: number;
-              indicative_price_kobo: number | null;
-            }
-          | undefined;
+        const liveRow = await db.queryOne<{
+          regulatory_classification: string;
+          listing_status: string;
+          availability_confidence: string;
+          stock_quantity: number;
+          indicative_price_kobo: number | null;
+        }>(
+          'SELECT regulatory_classification, listing_status, availability_confidence, stock_quantity, indicative_price_kobo FROM pharmacy_products WHERE id = $1 LIMIT 1',
+          [p.productId],
+        );
 
         const liveReg = liveRow?.regulatory_classification || p.regulatoryClassification;
         const liveListing = liveRow?.listing_status || p.listingStatus;
         const liveConf = liveRow?.availability_confidence || p.availabilityConfidence;
-        const liveStock = liveRow?.stock_quantity ?? p.stockQuantity;
-        const livePrice = liveRow ? liveRow.indicative_price_kobo : p.indicativePriceKobo;
+        const liveStock = liveRow ? toInt(liveRow.stock_quantity) : p.stockQuantity;
+        const livePrice = liveRow
+          ? liveRow.indicative_price_kobo !== null
+            ? toInt(liveRow.indicative_price_kobo)
+            : null
+          : p.indicativePriceKobo;
 
         if (liveReg === 'PROHIBITED_CONTROLLED') {
           return finalize(
@@ -637,7 +645,7 @@ async function processSessionStep(
           indicativePriceKobo: livePrice,
         };
 
-        const checkoutEnabled = isPharmacyCheckoutEnabled();
+        const checkoutEnabled = await isPharmacyCheckoutEnabled();
         if (
           !checkoutEnabled ||
           liveReg === 'NOT_APPROVED' ||
@@ -683,10 +691,10 @@ async function processSessionStep(
         if (input !== '1' || !ctx.selectedPharmacy) {
           return finalize('CON', 'Reply 1 to send free enquiry or 0 for Main menu:', 'PHARMACY_ENQUIRY_CONFIRM', ctx, session.id);
         }
-        const customer = withTransaction((txDb) =>
+        const customer = await withTransaction((txDb) =>
           findOrCreateUssdCustomer(txDb, reqData.phoneNumberNormalized),
         );
-        const enq = createAvailabilityEnquiry(customer, {
+        const enq = await createAvailabilityEnquiry(customer, {
           businessId: ctx.selectedPharmacy.businessId,
           pharmacyProductId: ctx.selectedPharmacy.productId,
           requestedQuery: `${ctx.selectedPharmacy.name} (${ctx.selectedPharmacy.strengthOrPack})`,
@@ -709,10 +717,10 @@ async function processSessionStep(
           return finalize('CON', menu.message, 'MAIN_MENU', {}, session.id);
         }
         if (input === '1' && ctx.selectedPharmacy) {
-          const customer = withTransaction((txDb) =>
+          const customer = await withTransaction((txDb) =>
             findOrCreateUssdCustomer(txDb, reqData.phoneNumberNormalized),
           );
-          const enq = createAvailabilityEnquiry(customer, {
+          const enq = await createAvailabilityEnquiry(customer, {
             businessId: ctx.selectedPharmacy.businessId,
             pharmacyProductId: ctx.selectedPharmacy.productId,
             requestedQuery: `${ctx.selectedPharmacy.name} (Rx enquiry)`,
@@ -778,11 +786,12 @@ async function processSessionStep(
           return finalize('CON', 'Reply 1 for Delivery, 2 for Pickup, or 0 for Menu:', 'PHARMACY_FULFILMENT', ctx, session.id);
         }
 
-        const existingIds = findCustomerIdsByNormalizedPhone(db, reqData.phoneNumberNormalized);
+        const existingIds = await findCustomerIdsByNormalizedPhone(db, reqData.phoneNumberNormalized);
         if (existingIds.length > 0) {
-          const userRow = db
-            .prepare('SELECT saved_address, default_area FROM users WHERE id = ? LIMIT 1')
-            .get(existingIds[0]) as { saved_address: string; default_area: string } | undefined;
+          const userRow = await db.queryOne<{ saved_address: string; default_area: string }>(
+            'SELECT saved_address, default_area FROM users WHERE id = $1 LIMIT 1',
+            [existingIds[0]],
+          );
           if (userRow?.saved_address && userRow.saved_address.trim().length >= 4) {
             const area = userRow.default_area || 'Oke-Fia';
             const addr = userRow.saved_address.trim();
@@ -851,10 +860,10 @@ async function processSessionStep(
         }
 
         try {
-          const customer = withTransaction((txDb) =>
+          const customer = await withTransaction((txDb) =>
             findOrCreateUssdCustomer(txDb, reqData.phoneNumberNormalized, ctx.deliveryArea || 'Oke-Fia'),
           );
-          const order = createOrder(customer, {
+          const order = await createOrder(customer, {
             businessId: selected.businessId,
             fulfilmentMethod: ctx.fulfilmentMethod || 'COLLECTION',
             deliveryArea: ctx.deliveryArea || 'Oke-Fia',
@@ -906,15 +915,17 @@ async function processSessionStep(
         }
 
         const bank = NIGERIAN_USSD_BANKS[idx];
-        const orderRow = db
-          .prepare('SELECT customer_id FROM orders WHERE id = ? LIMIT 1')
-          .get(ctx.pendingOrderId) as { customer_id: string } | undefined;
+        const orderRow = await db.queryOne<{ customer_id: string }>(
+          'SELECT customer_id FROM orders WHERE id = $1 LIMIT 1',
+          [ctx.pendingOrderId],
+        );
         if (!orderRow) {
           return finalize('END', 'Order not found. Please dial again.', 'COMPLETED_END', ctx, session.id);
         }
-        const userRow = db
-          .prepare('SELECT email, full_name FROM users WHERE id = ? LIMIT 1')
-          .get(orderRow.customer_id) as { email: string | null; full_name: string } | undefined;
+        const userRow = await db.queryOne<{ email: string | null; full_name: string }>(
+          'SELECT email, full_name FROM users WHERE id = $1 LIMIT 1',
+          [orderRow.customer_id],
+        );
 
         const isLiveGateway = Boolean(process.env.FLW_SECRET_KEY?.trim());
         const hasEmail = Boolean(userRow?.email && userRow.email.includes('@'));
@@ -969,15 +980,17 @@ async function processSessionStep(
         if (!ctx.pendingOrderId || !ctx.pendingBankCode) {
           return finalize('END', 'Session payment data missing. Please dial again.', 'COMPLETED_END', ctx, session.id);
         }
-        const orderRow = db
-          .prepare('SELECT customer_id FROM orders WHERE id = ? LIMIT 1')
-          .get(ctx.pendingOrderId) as { customer_id: string } | undefined;
+        const orderRow = await db.queryOne<{ customer_id: string }>(
+          'SELECT customer_id FROM orders WHERE id = $1 LIMIT 1',
+          [ctx.pendingOrderId],
+        );
         if (!orderRow) {
           return finalize('END', 'Order not found.', 'COMPLETED_END', ctx, session.id);
         }
-        const userRow = db
-          .prepare('SELECT full_name FROM users WHERE id = ? LIMIT 1')
-          .get(orderRow.customer_id) as { full_name: string } | undefined;
+        const userRow = await db.queryOne<{ full_name: string }>(
+          'SELECT full_name FROM users WHERE id = $1 LIMIT 1',
+          [orderRow.customer_id],
+        );
 
         const charge = await initializeUssdBankCharge({
           orderId: ctx.pendingOrderId,

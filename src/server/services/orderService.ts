@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, withTransaction } from '../db/client';
+import { getDb, toBool, toInt, toIso, withTransaction } from '../db/client';
 import type {
   AuthUser,
   DeliveryRecord,
@@ -18,58 +18,77 @@ import { createNotificationSafe } from './jobScheduler';
 import { assignPartnerDeliveryForOrder } from './deliveryService';
 import { trackAnalyticsEvent } from './analyticsService';
 import { isPharmacyCheckoutEnabled } from './searchService';
+import { recordAuditLogSafe } from './adminService';
 
-export function hydrateOrders(orderRows: Record<string, unknown>[]): OrderRecord[] {
+export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promise<OrderRecord[]> {
+  if (orderRows.length === 0) return [];
   const db = getDb();
-  const itemsStmt = db.prepare('SELECT * FROM order_items WHERE order_id = ?');
-  const historyStmt = db.prepare('SELECT * FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC');
-  const deliveryStmt = db.prepare(
-    `SELECT d.*, p.name as partner_name, p.phone as partner_phone
-     FROM delivery_requests d
-     JOIN delivery_partners p ON p.id = d.partner_id
-     WHERE d.order_id = ? LIMIT 1`,
-  );
+  const orderIds = orderRows.map((o) => String(o.id));
 
-  return orderRows.map((o) => {
-    const orderId = String(o.id);
-    const items = (itemsStmt.all(orderId) as Record<string, unknown>[]).map<OrderItemRecord>((i) => ({
+  const [itemsRes, historyRes, deliveryRes] = await Promise.all([
+    db.query('SELECT * FROM order_items WHERE order_id = ANY($1::text[])', [orderIds]),
+    db.query('SELECT * FROM order_status_history WHERE order_id = ANY($1::text[]) ORDER BY created_at ASC', [orderIds]),
+    db.query(
+      `SELECT d.*, p.name AS partner_name, p.phone AS partner_phone
+       FROM delivery_requests d
+       JOIN delivery_partners p ON p.id = d.partner_id
+       WHERE d.order_id = ANY($1::text[])`,
+      [orderIds],
+    ),
+  ]);
+
+  const itemsMap = new Map<string, OrderItemRecord[]>();
+  for (const i of itemsRes.rows) {
+    const oid = String(i.order_id);
+    const list = itemsMap.get(oid) || [];
+    list.push({
       id: String(i.id),
       menuItemId: i.menu_item_id ? String(i.menu_item_id) : null,
       pharmacyProductId: i.pharmacy_product_id ? String(i.pharmacy_product_id) : null,
       itemName: String(i.item_name),
-      unitPriceKobo: Number(i.unit_price_kobo),
-      quantity: Number(i.quantity),
-      lineTotalKobo: Number(i.line_total_kobo),
-    }));
+      unitPriceKobo: toInt(i.unit_price_kobo),
+      quantity: toInt(i.quantity),
+      lineTotalKobo: toInt(i.line_total_kobo),
+    });
+    itemsMap.set(oid, list);
+  }
 
-    const history = (historyStmt.all(orderId) as Record<string, unknown>[]).map<OrderStatusHistoryRecord>((h) => ({
+  const historyMap = new Map<string, OrderStatusHistoryRecord[]>();
+  for (const h of historyRes.rows) {
+    const oid = String(h.order_id);
+    const list = historyMap.get(oid) || [];
+    list.push({
       id: String(h.id),
       status: h.status as OrderStatus,
       note: String(h.note || ''),
       actorName: String(h.actor_name),
-      createdAt: String(h.created_at),
-    }));
+      createdAt: toIso(h.created_at),
+    });
+    historyMap.set(oid, list);
+  }
 
-    const dRow = deliveryStmt.get(orderId) as Record<string, unknown> | undefined;
-    const delivery: DeliveryRecord | null = dRow
-      ? {
-          id: String(dRow.id),
-          partnerName: String(dRow.partner_name),
-          partnerPhone: String(dRow.partner_phone),
-          status: dRow.status as DeliveryStatus,
-          estimatedMinutes: Number(dRow.estimated_minutes),
-          isApproachingDestination: Number(dRow.is_approaching_destination ?? 0) === 1,
-          proofNote: dRow.proof_note ? String(dRow.proof_note) : null,
-          issueReport: dRow.issue_report ? String(dRow.issue_report) : null,
-          updatedAt: String(dRow.updated_at),
-        }
-      : null;
+  const deliveryMap = new Map<string, DeliveryRecord>();
+  for (const dRow of deliveryRes.rows) {
+    deliveryMap.set(String(dRow.order_id), {
+      id: String(dRow.id),
+      partnerName: String(dRow.partner_name),
+      partnerPhone: String(dRow.partner_phone),
+      status: dRow.status as DeliveryStatus,
+      estimatedMinutes: toInt(dRow.estimated_minutes),
+      isApproachingDestination: toBool(dRow.is_approaching_destination),
+      proofNote: dRow.proof_note ? String(dRow.proof_note) : null,
+      issueReport: dRow.issue_report ? String(dRow.issue_report) : null,
+      updatedAt: toIso(dRow.updated_at),
+    });
+  }
 
+  return orderRows.map((o) => {
+    const orderId = String(o.id);
     return {
       id: orderId,
       orderNumber: String(o.order_number),
       orderCategory: (o.order_category || 'RESTAURANT') as OrderCategory,
-      orderChannel: (o.order_channel === 'USSD' ? 'USSD' : 'WEB'),
+      orderChannel: o.order_channel === 'USSD' ? 'USSD' : 'WEB',
       customerId: String(o.customer_id),
       customerName: String(o.customer_name),
       customerPhone: String(o.customer_phone),
@@ -82,28 +101,28 @@ export function hydrateOrders(orderRows: Record<string, unknown>[]): OrderRecord
       deliveryArea: String(o.delivery_area),
       deliveryAddress: String(o.delivery_address),
       deliveryInstructions: String(o.delivery_instructions || ''),
-      requiresPharmacistConfirmation: Number(o.requires_pharmacist_confirmation ?? 0) === 1,
-      requiresPrescriptionValidation: Number(o.requires_prescription_validation ?? 0) === 1,
+      requiresPharmacistConfirmation: toBool(o.requires_pharmacist_confirmation),
+      requiresPrescriptionValidation: toBool(o.requires_prescription_validation),
       prescriptionReference: o.prescription_reference ? String(o.prescription_reference) : null,
-      prescriptionVerified: Number(o.prescription_verified ?? 0) === 1,
-      subtotalKobo: Number(o.subtotal_kobo),
-      deliveryFeeKobo: Number(o.delivery_fee_kobo),
-      serviceFeeKobo: Number(o.service_fee_kobo),
-      totalKobo: Number(o.total_kobo),
+      prescriptionVerified: toBool(o.prescription_verified),
+      subtotalKobo: toInt(o.subtotal_kobo),
+      deliveryFeeKobo: toInt(o.delivery_fee_kobo),
+      serviceFeeKobo: toInt(o.service_fee_kobo),
+      totalKobo: toInt(o.total_kobo),
       status: o.status as OrderStatus,
       paymentStatus: o.payment_status as PaymentStatus,
       paymentProvider: o.payment_provider as 'FLUTTERWAVE' | 'PAYSTACK',
       paymentReference: String(o.payment_reference),
-      createdAt: String(o.created_at),
-      updatedAt: String(o.updated_at),
-      items,
-      history,
-      delivery,
+      createdAt: toIso(o.created_at),
+      updatedAt: toIso(o.updated_at),
+      items: itemsMap.get(orderId) || [],
+      history: historyMap.get(orderId) || [],
+      delivery: deliveryMap.get(orderId) || null,
     };
   });
 }
 
-export function createOrder(
+export async function createOrder(
   customer: AuthUser,
   input: {
     businessId: string;
@@ -120,7 +139,8 @@ export function createOrder(
     paymentProvider: 'FLUTTERWAVE' | 'PAYSTACK';
     items: { menuItemId?: string; pharmacyProductId?: string; quantity: number }[];
   },
-): OrderRecord {
+  requestId?: string,
+): Promise<OrderRecord> {
   const nowIso = new Date().toISOString();
   const orderId = crypto.randomUUID();
   const orderNumber = `ORD-OSG-${crypto.randomInt(1000, 9999)}`;
@@ -130,62 +150,68 @@ export function createOrder(
   const orderChannel = input.orderChannel === 'USSD' ? 'USSD' : 'WEB';
   const ussdSessionId = input.ussdSessionId?.trim() || null;
 
-  const order = withTransaction((db) => {
+  const pharmacyCheckoutEnabled = await isPharmacyCheckoutEnabled();
+
+  const { row, wasExisting } = await withTransaction(async (tx) => {
     if (idempotencyKey) {
-      const existingByKey = db
-        .prepare(
-          `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
-                  b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-           FROM orders o
-           JOIN users u ON u.id = o.customer_id
-           JOIN businesses b ON b.id = o.business_id
-           WHERE o.customer_id = ? AND o.idempotency_key = ? LIMIT 1`,
-        )
-        .get(customer.id, idempotencyKey) as Record<string, unknown> | undefined;
+      const existingByKey = await tx.queryOne(
+        `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+                b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+         FROM orders o
+         JOIN users u ON u.id = o.customer_id
+         JOIN businesses b ON b.id = o.business_id
+         WHERE o.customer_id = $1 AND o.idempotency_key = $2 LIMIT 1`,
+        [customer.id, idempotencyKey],
+      );
       if (existingByKey) {
-        return hydrateOrders([existingByKey])[0];
+        return { row: existingByKey, wasExisting: true };
       }
     }
 
     if (intentId) {
-      const intentRow = db
-        .prepare('SELECT id, user_id, consumed_order_id FROM purchase_intents WHERE id = ? LIMIT 1')
-        .get(intentId) as { id: string; user_id: string | null; consumed_order_id: string | null } | undefined;
+      const intentRow = await tx.queryOne<{
+        id: string;
+        user_id: string | null;
+        consumed_order_id: string | null;
+      }>('SELECT id, user_id, consumed_order_id FROM purchase_intents WHERE id = $1 LIMIT 1', [intentId]);
       if (intentRow) {
         if (intentRow.user_id && intentRow.user_id !== customer.id) {
           throw new ForbiddenError('Cannot place order using another customer’s saved selection.');
         }
         if (intentRow.consumed_order_id) {
-          const consumedOrder = db
-            .prepare(
-              `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
-                      b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-               FROM orders o
-               JOIN users u ON u.id = o.customer_id
-               JOIN businesses b ON b.id = o.business_id
-               WHERE o.id = ? LIMIT 1`,
-            )
-            .get(intentRow.consumed_order_id) as Record<string, unknown> | undefined;
+          const consumedOrder = await tx.queryOne(
+            `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+                    b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+             FROM orders o
+             JOIN users u ON u.id = o.customer_id
+             JOIN businesses b ON b.id = o.business_id
+             WHERE o.id = $1 LIMIT 1`,
+            [intentRow.consumed_order_id],
+          );
           if (consumedOrder) {
-            return hydrateOrders([consumedOrder])[0];
+            return { row: consumedOrder, wasExisting: true };
           }
         }
       }
     }
 
     if (input.customerPhone && input.customerPhone.trim().length >= 10) {
-      db.prepare('UPDATE users SET phone = ?, updated_at = ? WHERE id = ?').run(
+      await tx.execute('UPDATE users SET phone = $1, updated_at = $2 WHERE id = $3', [
         input.customerPhone.trim(),
         nowIso,
         customer.id,
-      );
+      ]);
     }
 
-    const biz = db
-      .prepare('SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = ? LIMIT 1')
-      .get(input.businessId) as
-      | { id: string; name: string; organisation_id: string; type: string; verification_status: string }
-      | undefined;
+    const biz = await tx.queryOne<{
+      id: string;
+      name: string;
+      organisation_id: string;
+      type: string;
+      verification_status: string;
+    }>('SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = $1 LIMIT 1', [
+      input.businessId,
+    ]);
 
     if (!biz) throw new NotFoundError('Business not found.');
     if (biz.verification_status === 'SUSPENDED') {
@@ -210,7 +236,7 @@ export function createOrder(
     }[] = [];
 
     if (isPharmacy) {
-      if (!isPharmacyCheckoutEnabled()) {
+      if (!pharmacyCheckoutEnabled) {
         throw new ForbiddenError(
           'Online pharmaceutical ordering is currently disabled under Nítòsí regulatory configuration. Please submit an availability enquiry to the pharmacy instead.',
         );
@@ -221,35 +247,29 @@ export function createOrder(
         );
       }
 
-      const prodStmt = db.prepare(
-        `SELECT id, name, strength_or_pack, indicative_price_kobo, stock_quantity,
-                availability_confidence, requires_pharmacist_review, requires_prescription,
-                regulatory_classification, listing_status
-         FROM pharmacy_products
-         WHERE id = ? AND business_id = ? LIMIT 1`,
-      );
-      const decrementStockStmt = db.prepare(
-        'UPDATE pharmacy_products SET stock_quantity = stock_quantity - ?, updated_at = ? WHERE id = ? AND stock_quantity >= ?',
-      );
-
       for (const reqItem of input.items) {
         if (!reqItem.pharmacyProductId) {
           throw new ConflictError('Pharmacy orders must reference valid pharmacy products.');
         }
-        const p = prodStmt.get(reqItem.pharmacyProductId, biz.id) as
-          | {
-              id: string;
-              name: string;
-              strength_or_pack: string;
-              indicative_price_kobo: number | null;
-              stock_quantity: number;
-              availability_confidence: string;
-              requires_pharmacist_review: number;
-              requires_prescription: number;
-              regulatory_classification: string;
-              listing_status: string;
-            }
-          | undefined;
+        const p = await tx.queryOne<{
+          id: string;
+          name: string;
+          strength_or_pack: string;
+          indicative_price_kobo: number | null;
+          stock_quantity: number;
+          availability_confidence: string;
+          requires_pharmacist_review: boolean | number;
+          requires_prescription: boolean | number;
+          regulatory_classification: string;
+          listing_status: string;
+        }>(
+          `SELECT id, name, strength_or_pack, indicative_price_kobo, stock_quantity,
+                  availability_confidence, requires_pharmacist_review, requires_prescription,
+                  regulatory_classification, listing_status
+           FROM pharmacy_products
+           WHERE id = $1 AND business_id = $2 LIMIT 1`,
+          [reqItem.pharmacyProductId, biz.id],
+        );
 
         if (!p) {
           throw new NotFoundError(`Pharmacy product ${reqItem.pharmacyProductId} does not belong to ${biz.name}.`);
@@ -264,31 +284,31 @@ export function createOrder(
             `${p.name} has not received administrative approval for online pharmaceutical ordering.`,
           );
         }
-        if (p.availability_confidence === 'UNAVAILABLE' || p.stock_quantity < reqItem.quantity) {
-          throw new ConflictError(
-            `${p.name} does not have sufficient confirmed stock (${p.stock_quantity} available).`,
-          );
+        const stockQty = toInt(p.stock_quantity);
+        if (p.availability_confidence === 'UNAVAILABLE' || stockQty < reqItem.quantity) {
+          throw new ConflictError(`${p.name} does not have sufficient confirmed stock (${stockQty} available).`);
         }
-        if (p.indicative_price_kobo === null || p.indicative_price_kobo <= 0) {
+        const unitPrice = p.indicative_price_kobo !== null ? toInt(p.indicative_price_kobo) : 0;
+        if (unitPrice <= 0) {
           throw new ConflictError(`${p.name} requires an availability quote before ordering.`);
         }
 
-        if (
-          p.requires_prescription === 1 ||
-          p.regulatory_classification === 'REQUIRES_PRESCRIPTION'
-        ) {
+        if (toBool(p.requires_prescription) || p.regulatory_classification === 'REQUIRES_PRESCRIPTION') {
           requiresPrescriptionValidation = true;
         }
         if (
-          p.requires_pharmacist_review === 1 ||
+          toBool(p.requires_pharmacist_review) ||
           p.regulatory_classification === 'REQUIRES_PHARMACIST_REVIEW' ||
           p.availability_confidence === 'AWAITING_CONFIRMATION'
         ) {
           requiresPharmacistConfirmation = true;
         }
 
-        const stockUpdate = decrementStockStmt.run(reqItem.quantity, nowIso, p.id, reqItem.quantity);
-        if (stockUpdate.changes === 0) {
+        const stockUpdate = await tx.execute(
+          'UPDATE pharmacy_products SET stock_quantity = stock_quantity - $1, updated_at = $2 WHERE id = $3 AND stock_quantity >= $4',
+          [reqItem.quantity, nowIso, p.id, reqItem.quantity],
+        );
+        if (stockUpdate.rowCount === 0) {
           throw new ConflictError(`${p.name} just ran out of available stock.`);
         }
 
@@ -296,9 +316,9 @@ export function createOrder(
           menuItemId: null,
           pharmacyProductId: p.id,
           itemName: `${p.name} (${p.strength_or_pack})`,
-          unitPriceKobo: p.indicative_price_kobo,
+          unitPriceKobo: unitPrice,
           quantity: reqItem.quantity,
-          lineTotalKobo: p.indicative_price_kobo * reqItem.quantity,
+          lineTotalKobo: unitPrice * reqItem.quantity,
         });
       }
 
@@ -314,27 +334,30 @@ export function createOrder(
         initialStatus = 'AWAITING_PHARMACY_CONFIRMATION';
       }
     } else {
-      // Restaurant & local business ordering (strictly preserved)
-      const menuStmt = db.prepare(
-        'SELECT id, name, price_kobo, is_available FROM menu_items WHERE id = ? AND business_id = ? LIMIT 1',
-      );
       for (const reqItem of input.items) {
         if (!reqItem.menuItemId) {
           throw new ConflictError('Menu orders must reference valid menu items.');
         }
-        const m = menuStmt.get(reqItem.menuItemId, biz.id) as
-          | { id: string; name: string; price_kobo: number; is_available: number }
-          | undefined;
+        const m = await tx.queryOne<{
+          id: string;
+          name: string;
+          price_kobo: number;
+          is_available: boolean | number;
+        }>('SELECT id, name, price_kobo, is_available FROM menu_items WHERE id = $1 AND business_id = $2 LIMIT 1', [
+          reqItem.menuItemId,
+          biz.id,
+        ]);
         if (!m) throw new NotFoundError(`Menu item ${reqItem.menuItemId} does not belong to ${biz.name}.`);
-        if (m.is_available !== 1) throw new ConflictError(`${m.name} is currently marked unavailable.`);
+        if (!toBool(m.is_available)) throw new ConflictError(`${m.name} is currently marked unavailable.`);
 
+        const unitPrice = toInt(m.price_kobo);
         resolvedItems.push({
           menuItemId: m.id,
           pharmacyProductId: null,
           itemName: m.name,
-          unitPriceKobo: m.price_kobo,
+          unitPriceKobo: unitPrice,
           quantity: reqItem.quantity,
-          lineTotalKobo: m.price_kobo * reqItem.quantity,
+          lineTotalKobo: unitPrice * reqItem.quantity,
         });
       }
     }
@@ -345,7 +368,7 @@ export function createOrder(
       deliveryArea: input.deliveryArea,
     });
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO orders (
         id, order_number, order_category, order_channel, ussd_session_id,
         customer_id, business_id, fulfilment_method,
@@ -355,53 +378,55 @@ export function createOrder(
         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
         status, payment_status, payment_provider, payment_reference, idempotency_key,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
-    ).run(
-      orderId,
-      orderNumber,
-      orderCategory,
-      orderChannel,
-      ussdSessionId,
-      customer.id,
-      biz.id,
-      input.fulfilmentMethod,
-      input.deliveryArea,
-      input.deliveryAddress,
-      input.deliveryInstructions,
-      requiresPharmacistConfirmation ? 1 : 0,
-      requiresPrescriptionValidation ? 1 : 0,
-      prescriptionRef,
-      totals.subtotalKobo,
-      totals.deliveryFeeKobo,
-      totals.serviceFeeKobo,
-      totals.totalKobo,
-      initialStatus,
-      input.paymentProvider,
-      paymentReference,
-      idempotencyKey,
-      nowIso,
-      nowIso,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, FALSE, $15, $16, $17, $18, $19, 'PENDING', $20, $21, $22, $23, $24)`,
+      [
+        orderId,
+        orderNumber,
+        orderCategory,
+        orderChannel,
+        ussdSessionId,
+        customer.id,
+        biz.id,
+        input.fulfilmentMethod,
+        input.deliveryArea,
+        input.deliveryAddress,
+        input.deliveryInstructions,
+        requiresPharmacistConfirmation,
+        requiresPrescriptionValidation,
+        prescriptionRef,
+        totals.subtotalKobo,
+        totals.deliveryFeeKobo,
+        totals.serviceFeeKobo,
+        totals.totalKobo,
+        initialStatus,
+        input.paymentProvider,
+        paymentReference,
+        idempotencyKey,
+        nowIso,
+        nowIso,
+      ],
     );
 
     if (intentId) {
-      db.prepare(
-        'UPDATE purchase_intents SET user_id = ?, consumed_order_id = ?, consumed_at = ?, updated_at = ? WHERE id = ?',
-      ).run(customer.id, orderId, nowIso, nowIso, intentId);
+      await tx.execute(
+        'UPDATE purchase_intents SET user_id = $1, consumed_order_id = $2, consumed_at = $3, updated_at = $4 WHERE id = $5',
+        [customer.id, orderId, nowIso, nowIso, intentId],
+      );
     }
 
-    const itemInsert = db.prepare(
-      'INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    );
     for (const item of resolvedItems) {
-      itemInsert.run(
-        crypto.randomUUID(),
-        orderId,
-        item.menuItemId,
-        item.pharmacyProductId,
-        item.itemName,
-        item.unitPriceKobo,
-        item.quantity,
-        item.lineTotalKobo,
+      await tx.execute(
+        'INSERT INTO order_items (id, order_id, menu_item_id, pharmacy_product_id, item_name, unit_price_kobo, quantity, line_total_kobo) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [
+          crypto.randomUUID(),
+          orderId,
+          item.menuItemId,
+          item.pharmacyProductId,
+          item.itemName,
+          item.unitPriceKobo,
+          item.quantity,
+          item.lineTotalKobo,
+        ],
       );
     }
 
@@ -413,118 +438,120 @@ export function createOrder(
           : 'Lovely! Your pharmacy order is in and awaiting payment confirmation.'
       : 'Lovely! Your order is in and awaiting payment verification.';
 
-    db.prepare(
-      'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(
-      crypto.randomUUID(),
-      orderId,
-      initialStatus,
-      initialNote,
-      customer.fullName,
-      nowIso,
+    await tx.execute(
+      'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [crypto.randomUUID(), orderId, initialStatus, initialNote, customer.fullName, nowIso],
     );
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO payments (id, order_id, provider, reference, amount_kobo, currency, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'NGN', 'PENDING', ?, ?)`,
-    ).run(crypto.randomUUID(), orderId, input.paymentProvider, paymentReference, totals.totalKobo, nowIso, nowIso);
+       VALUES ($1, $2, $3, $4, $5, 'NGN', 'PENDING', $6, $7)`,
+      [crypto.randomUUID(), orderId, input.paymentProvider, paymentReference, totals.totalKobo, nowIso, nowIso],
+    );
 
-    const fullRow = db
-      .prepare(
-        `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
-                b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-         FROM orders o
-         JOIN users u ON u.id = o.customer_id
-         JOIN businesses b ON b.id = o.business_id
-         WHERE o.id = ?`,
-      )
-      .get(orderId) as Record<string, unknown>;
+    const fullRow = (await tx.queryOne(
+      `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+              b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+       FROM orders o
+       JOIN users u ON u.id = o.customer_id
+       JOIN businesses b ON b.id = o.business_id
+       WHERE o.id = $1`,
+      [orderId],
+    ))!;
 
-    return hydrateOrders([fullRow])[0];
+    return { row: fullRow, wasExisting: false };
   });
 
-  trackAnalyticsEvent('order_created', customer.role, {
-    orderCategory: order.orderCategory,
-    fulfilmentMethod: input.fulfilmentMethod,
-    totalKobo: order.totalKobo,
-  });
+  const order = (await hydrateOrders([row]))[0];
+
+  if (!wasExisting) {
+    await trackAnalyticsEvent('order_created', customer.role, {
+      orderCategory: order.orderCategory,
+      fulfilmentMethod: input.fulfilmentMethod,
+      totalKobo: order.totalKobo,
+    });
+    await recordAuditLogSafe({
+      actor: customer,
+      action: 'ORDER_CREATED',
+      entityType: 'ORDER',
+      entityId: order.id,
+      requestId,
+      details: `Order ${order.orderNumber} (${order.orderCategory}) created for ${order.businessName}`,
+      metadata: { orderNumber: order.orderNumber, totalKobo: order.totalKobo },
+    });
+  }
 
   return order;
 }
 
 export const createRestaurantOrder = createOrder;
 
-export function listCustomerOrders(customerId: string): OrderRecord[] {
+export async function listCustomerOrders(customerId: string): Promise<OrderRecord[]> {
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
-              b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-       FROM orders o
-       JOIN users u ON u.id = o.customer_id
-       JOIN businesses b ON b.id = o.business_id
-       WHERE o.customer_id = ?
-       ORDER BY o.created_at DESC`,
-    )
-    .all(customerId) as Record<string, unknown>[];
-  return hydrateOrders(rows);
+  const rowsRes = await db.query(
+    `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+            b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+     FROM orders o
+     JOIN users u ON u.id = o.customer_id
+     JOIN businesses b ON b.id = o.business_id
+     WHERE o.customer_id = $1
+     ORDER BY o.created_at DESC`,
+    [customerId],
+  );
+  return hydrateOrders(rowsRes.rows);
 }
 
-export function listMerchantOrders(organisationId: string): OrderRecord[] {
+export async function listMerchantOrders(organisationId: string): Promise<OrderRecord[]> {
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
-              b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-       FROM orders o
-       JOIN users u ON u.id = o.customer_id
-       JOIN businesses b ON b.id = o.business_id
-       WHERE b.organisation_id = ?
-       ORDER BY CASE WHEN o.status IN (
-         'PENDING','AWAITING_PHARMACY_CONFIRMATION','AWAITING_PRESCRIPTION_VERIFICATION',
-         'ACCEPTED','PREPARING','READY','READY_FOR_COLLECTION','READY_FOR_DISPATCH','OUT_FOR_DELIVERY'
-       ) THEN 0 ELSE 1 END, o.created_at DESC`,
-    )
-    .all(organisationId) as Record<string, unknown>[];
-  return hydrateOrders(rows);
+  const rowsRes = await db.query(
+    `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+            b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+     FROM orders o
+     JOIN users u ON u.id = o.customer_id
+     JOIN businesses b ON b.id = o.business_id
+     WHERE b.organisation_id = $1
+     ORDER BY CASE WHEN o.status IN (
+       'PENDING','AWAITING_PHARMACY_CONFIRMATION','AWAITING_PRESCRIPTION_VERIFICATION',
+       'ACCEPTED','PREPARING','READY','READY_FOR_COLLECTION','READY_FOR_DISPATCH','OUT_FOR_DELIVERY'
+     ) THEN 0 ELSE 1 END, o.created_at DESC`,
+    [organisationId],
+  );
+  return hydrateOrders(rowsRes.rows);
 }
 
-export function transitionMerchantOrderStatus(
+export async function transitionMerchantOrderStatus(
   merchantUser: AuthUser,
   organisationId: string,
   orderId: string,
   nextStatus: OrderStatus,
   note: string,
-  options?: { verifyPrescription?: boolean },
-): OrderRecord {
+  options?: { verifyPrescription?: boolean; requestId?: string },
+): Promise<OrderRecord> {
   const nowIso = new Date().toISOString();
 
-  return withTransaction((db) => {
-    const row = db
-      .prepare(
-        `SELECT o.id, o.order_number, o.order_category, o.customer_id, o.status, o.payment_status,
-                o.fulfilment_method, o.delivery_area, o.requires_prescription_validation, o.prescription_verified,
-                b.organisation_id, b.name as business_name
-         FROM orders o
-         JOIN businesses b ON b.id = o.business_id
-         WHERE o.id = ? LIMIT 1`,
-      )
-      .get(orderId) as
-      | {
-          id: string;
-          order_number: string;
-          order_category: OrderCategory;
-          customer_id: string;
-          status: OrderStatus;
-          payment_status: PaymentStatus;
-          fulfilment_method: FulfilmentMethod;
-          delivery_area: string;
-          requires_prescription_validation: number;
-          prescription_verified: number;
-          organisation_id: string;
-          business_name: string;
-        }
-      | undefined;
+  const { fullRow, prevStatus, customerId, orderNumber, businessName } = await withTransaction(async (tx) => {
+    const row = await tx.queryOne<{
+      id: string;
+      order_number: string;
+      order_category: OrderCategory;
+      customer_id: string;
+      status: OrderStatus;
+      payment_status: PaymentStatus;
+      fulfilment_method: FulfilmentMethod;
+      delivery_area: string;
+      requires_prescription_validation: boolean | number;
+      prescription_verified: boolean | number;
+      organisation_id: string;
+      business_name: string;
+    }>(
+      `SELECT o.id, o.order_number, o.order_category, o.customer_id, o.status, o.payment_status,
+              o.fulfilment_method, o.delivery_area, o.requires_prescription_validation, o.prescription_verified,
+              b.organisation_id, b.name AS business_name
+       FROM orders o
+       JOIN businesses b ON b.id = o.business_id
+       WHERE o.id = $1 LIMIT 1`,
+      [orderId],
+    );
 
     if (!row) throw new NotFoundError('Order not found.');
     if (row.organisation_id !== organisationId) {
@@ -549,84 +576,106 @@ export function transitionMerchantOrderStatus(
       throw new ConflictError('Provide a short reason when declining an order.');
     }
 
-    const markPrescriptionVerified =
-      options?.verifyPrescription || row.prescription_verified === 1 ? 1 : 0;
+    const markPrescriptionVerified = Boolean(options?.verifyPrescription) || toBool(row.prescription_verified);
 
-    db.prepare(
-      'UPDATE orders SET status = ?, prescription_verified = ?, updated_at = ? WHERE id = ?',
-    ).run(nextStatus, markPrescriptionVerified, nowIso, orderId);
+    await tx.execute('UPDATE orders SET status = $1, prescription_verified = $2, updated_at = $3 WHERE id = $4', [
+      nextStatus,
+      markPrescriptionVerified,
+      nowIso,
+      orderId,
+    ]);
 
-    // Restore reserved pharmacy stock if declined or cancelled
     if (row.order_category === 'PHARMACY' && (nextStatus === 'REJECTED' || nextStatus === 'CANCELLED')) {
-      const itemsToRestore = db
-        .prepare('SELECT pharmacy_product_id, quantity FROM order_items WHERE order_id = ? AND pharmacy_product_id IS NOT NULL')
-        .all(orderId) as { pharmacy_product_id: string; quantity: number }[];
-      const restoreStmt = db.prepare(
-        'UPDATE pharmacy_products SET stock_quantity = stock_quantity + ?, updated_at = ? WHERE id = ?',
+      const itemsRes = await tx.query<{ pharmacy_product_id: string; quantity: number }>(
+        'SELECT pharmacy_product_id, quantity FROM order_items WHERE order_id = $1 AND pharmacy_product_id IS NOT NULL',
+        [orderId],
       );
-      for (const item of itemsToRestore) {
-        restoreStmt.run(item.quantity, nowIso, item.pharmacy_product_id);
+      for (const item of itemsRes.rows) {
+        await tx.execute('UPDATE pharmacy_products SET stock_quantity = stock_quantity + $1, updated_at = $2 WHERE id = $3', [
+          toInt(item.quantity),
+          nowIso,
+          item.pharmacy_product_id,
+        ]);
       }
     }
 
-    db.prepare(
-      'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(
-      crypto.randomUUID(),
-      orderId,
-      nextStatus,
-      note || `Status updated to ${nextStatus.replace(/_/g, ' ').toLowerCase()}`,
-      merchantUser.fullName,
-      nowIso,
+    await tx.execute(
+      'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [
+        crypto.randomUUID(),
+        orderId,
+        nextStatus,
+        note || `Status updated to ${nextStatus.replace(/_/g, ' ').toLowerCase()}`,
+        merchantUser.fullName,
+        nowIso,
+      ],
     );
 
     if (
       (nextStatus === 'READY' || nextStatus === 'READY_FOR_DISPATCH') &&
       row.fulfilment_method === 'DELIVERY'
     ) {
-      assignPartnerDeliveryForOrder(db, orderId, row.delivery_area);
+      await assignPartnerDeliveryForOrder(tx, orderId, row.delivery_area);
     }
     if (nextStatus === 'OUT_FOR_DELIVERY') {
-      db.prepare("UPDATE delivery_requests SET status = 'IN_TRANSIT', updated_at = ? WHERE order_id = ?").run(
+      await tx.execute("UPDATE delivery_requests SET status = 'IN_TRANSIT', updated_at = $1 WHERE order_id = $2", [
         nowIso,
         orderId,
-      );
+      ]);
     }
     if (nextStatus === 'DELIVERED') {
-      db.prepare(
-        "UPDATE delivery_requests SET status = 'DELIVERED', is_approaching_destination = 0, proof_note = COALESCE(proof_note, 'Delivered! Handed to recipient.'), updated_at = ? WHERE order_id = ?",
-      ).run(nowIso, orderId);
+      await tx.execute(
+        "UPDATE delivery_requests SET status = 'DELIVERED', is_approaching_destination = FALSE, proof_note = COALESCE(proof_note, 'Delivered! Handed to recipient.'), updated_at = $1 WHERE order_id = $2",
+        [nowIso, orderId],
+      );
     }
 
-    const friendlyMsg =
-      nextStatus === 'ACCEPTED'
-        ? `Good news! ${row.business_name} accepted your order.`
-        : nextStatus === 'READY' || nextStatus === 'READY_FOR_COLLECTION' || nextStatus === 'READY_FOR_DISPATCH'
-          ? `Almost there. Your order from ${row.business_name} is ready.`
-          : nextStatus === 'OUT_FOR_DELIVERY'
-            ? `Your order from ${row.business_name} is on its way!`
-            : nextStatus === 'DELIVERED'
-              ? `Delivered! Hope everything from ${row.business_name} helps you well.`
-              : `${row.business_name} updated your order status to ${nextStatus.replace(/_/g, ' ').toLowerCase()}.`;
+    const updatedRow = (await tx.queryOne(
+      `SELECT o.*, u.full_name AS customer_name, u.phone AS customer_phone,
+              b.name AS business_name, b.slug AS business_slug, b.phone AS business_phone, b.area AS business_area
+       FROM orders o
+       JOIN users u ON u.id = o.customer_id
+       JOIN businesses b ON b.id = o.business_id
+       WHERE o.id = $1`,
+      [orderId],
+    ))!;
 
-    createNotificationSafe({
-      userId: row.customer_id,
-      title: `Order ${row.order_number} update`,
-      message: friendlyMsg,
-      category: 'ORDER',
-    });
-
-    const fullRow = db
-      .prepare(
-        `SELECT o.*, u.full_name as customer_name, u.phone as customer_phone,
-                b.name as business_name, b.slug as business_slug, b.phone as business_phone, b.area as business_area
-         FROM orders o
-         JOIN users u ON u.id = o.customer_id
-         JOIN businesses b ON b.id = o.business_id
-         WHERE o.id = ?`,
-      )
-      .get(orderId) as Record<string, unknown>;
-
-    return hydrateOrders([fullRow])[0];
+    return {
+      fullRow: updatedRow,
+      prevStatus: row.status,
+      customerId: row.customer_id,
+      orderNumber: row.order_number,
+      businessName: row.business_name,
+    };
   });
+
+  const friendlyMsg =
+    nextStatus === 'ACCEPTED'
+      ? `Good news! ${businessName} accepted your order.`
+      : nextStatus === 'READY' || nextStatus === 'READY_FOR_COLLECTION' || nextStatus === 'READY_FOR_DISPATCH'
+        ? `Almost there. Your order from ${businessName} is ready.`
+        : nextStatus === 'OUT_FOR_DELIVERY'
+          ? `Your order from ${businessName} is on its way!`
+          : nextStatus === 'DELIVERED'
+            ? `Delivered! Hope everything from ${businessName} helps you well.`
+            : `${businessName} updated your order status to ${nextStatus.replace(/_/g, ' ').toLowerCase()}.`;
+
+  await createNotificationSafe({
+    userId: customerId,
+    title: `Order ${orderNumber} update`,
+    message: friendlyMsg,
+    category: 'ORDER',
+  });
+
+  await recordAuditLogSafe({
+    actor: merchantUser,
+    action: 'ORDER_STATUS_CHANGED',
+    entityType: 'ORDER',
+    entityId: orderId,
+    requestId: options?.requestId,
+    details: `Order ${orderNumber}: ${prevStatus} -> ${nextStatus}`,
+    metadata: { prevStatus, nextStatus },
+  });
+
+  return (await hydrateOrders([fullRow]))[0];
 }

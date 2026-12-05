@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { getDb, withTransaction } from '../db/client';
+import { getDb, toInt, toIso, toIsoOrNull, withTransaction } from '../db/client';
 import type {
   AuthUser,
   BusinessCategoryChoice,
@@ -18,10 +18,11 @@ import {
 import {
   deleteVerificationImage,
   readVerificationImage,
-  saveVerificationImage,
+  saveVerificationImageBlob,
+  validateVerificationImageBuffer,
 } from './storageService';
-import { rebuildSearchIndex } from '../db/seed';
 import { createNotificationSafe } from './jobScheduler';
+import { recordAuditLogSafe } from './adminService';
 
 const CATEGORY_MAP: Record<
   BusinessCategoryChoice,
@@ -45,34 +46,32 @@ function mapPhotoRow(r: Record<string, unknown>): VerificationPhotoRecord {
     verificationId: r.verification_id ? String(r.verification_id) : null,
     originalFilename: String(r.original_filename),
     mimeType: String(r.mime_type),
-    sizeBytes: Number(r.size_bytes),
-    createdAt: String(r.created_at),
+    sizeBytes: toInt(r.size_bytes),
+    createdAt: toIso(r.created_at),
   };
 }
 
-export function getLatestVerificationForBusiness(businessId: string): BusinessVerificationRecord | null {
+export async function getLatestVerificationForBusiness(businessId: string): Promise<BusinessVerificationRecord | null> {
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT bv.*, u.email as reviewer_email
-       FROM business_verifications bv
-       LEFT JOIN users u ON u.id = bv.reviewer_id
-       WHERE bv.business_id = ?
-       ORDER BY COALESCE(bv.reviewed_at, bv.submitted_at, '') DESC, bv.rowid DESC
-       LIMIT 1`,
-    )
-    .get(businessId) as Record<string, unknown> | undefined;
+  const row = await db.queryOne<Record<string, unknown>>(
+    `SELECT bv.*, u.email AS reviewer_email
+     FROM business_verifications bv
+     LEFT JOIN users u ON u.id = bv.reviewer_id
+     WHERE bv.business_id = $1
+     ORDER BY COALESCE(bv.reviewed_at, bv.submitted_at, bv.created_at) DESC, bv.created_at DESC, bv.id DESC
+     LIMIT 1`,
+    [businessId],
+  );
 
   if (!row) return null;
 
-  const photoRows = db
-    .prepare(
-      `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, created_at
-       FROM business_verification_photos
-       WHERE business_id = ? AND verification_id = ?
-       ORDER BY created_at ASC`,
-    )
-    .all(businessId, String(row.id)) as Record<string, unknown>[];
+  const photoRes = await db.query(
+    `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, created_at
+     FROM business_verification_photos
+     WHERE business_id = $1 AND verification_id = $2
+     ORDER BY created_at ASC`,
+    [businessId, String(row.id)],
+  );
 
   return {
     id: String(row.id),
@@ -88,68 +87,49 @@ export function getLatestVerificationForBusiness(businessId: string): BusinessVe
     reviewNote: String(row.review_note || ''),
     reviewerId: row.reviewer_id ? String(row.reviewer_id) : null,
     reviewerEmail: row.reviewer_email ? String(row.reviewer_email) : null,
-    submittedAt: row.submitted_at ? String(row.submitted_at) : null,
-    reviewedAt: row.reviewed_at ? String(row.reviewed_at) : null,
-    photos: photoRows.map(mapPhotoRow),
+    submittedAt: toIsoOrNull(row.submitted_at),
+    reviewedAt: toIsoOrNull(row.reviewed_at),
+    photos: photoRes.rows.map(mapPhotoRow),
   };
 }
 
-export function getMerchantVerificationWorkspace(organisationId: string): {
+export async function getMerchantVerificationWorkspace(organisationId: string): Promise<{
   verificationStatus: VerificationStatus;
   latestVerification: BusinessVerificationRecord | null;
   draftPhotos: VerificationPhotoRecord[];
-} {
+}> {
   const db = getDb();
-  const biz = db
-    .prepare('SELECT id, verification_status FROM businesses WHERE organisation_id = ? LIMIT 1')
-    .get(organisationId) as { id: string; verification_status: VerificationStatus } | undefined;
+  const biz = await db.queryOne<{ id: string; verification_status: VerificationStatus }>(
+    'SELECT id, verification_status FROM businesses WHERE organisation_id = $1 LIMIT 1',
+    [organisationId],
+  );
 
   if (!biz) throw new NotFoundError('Business not found for organisation.');
 
-  const latestVerification = getLatestVerificationForBusiness(biz.id);
-  const draftRows = db
-    .prepare(
-      `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, created_at
-       FROM business_verification_photos
-       WHERE business_id = ? AND verification_id IS NULL
-       ORDER BY created_at ASC`,
-    )
-    .all(biz.id) as Record<string, unknown>[];
+  const latestVerification = await getLatestVerificationForBusiness(biz.id);
+  const draftRes = await db.query(
+    `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, created_at
+     FROM business_verification_photos
+     WHERE business_id = $1 AND verification_id IS NULL
+     ORDER BY created_at ASC`,
+    [biz.id],
+  );
 
   return {
     verificationStatus: biz.verification_status,
     latestVerification,
-    draftPhotos: draftRows.map(mapPhotoRow),
+    draftPhotos: draftRes.rows.map(mapPhotoRow),
   };
 }
 
-export function uploadBusinessVerificationPhoto(params: {
+export async function uploadBusinessVerificationPhoto(params: {
   organisationId: string;
   userId: string;
   buffer: Buffer;
   declaredMimeType?: string;
   originalFilename: string;
-}): VerificationPhotoRecord {
-  const db = getDb();
-  const biz = db
-    .prepare('SELECT id, verification_status FROM businesses WHERE organisation_id = ? LIMIT 1')
-    .get(params.organisationId) as { id: string; verification_status: VerificationStatus } | undefined;
-
-  if (!biz) throw new NotFoundError('Business not found.');
-  if (biz.verification_status === 'PENDING' || biz.verification_status === 'PENDING_REVIEW') {
-    throw new ConflictError('Verification is currently under review. Modifications are locked until review finishes.');
-  }
-
-  const countRow = db
-    .prepare(
-      'SELECT COUNT(*) as c FROM business_verification_photos WHERE business_id = ? AND verification_id IS NULL',
-    )
-    .get(biz.id) as { c: number };
-  if (countRow.c >= 8) {
-    throw new AppError(400, 'TOO_MANY_DRAFT_PHOTOS', 'Remove an unused draft photo before uploading another.');
-  }
-
-  const saved = saveVerificationImage({
+}): Promise<VerificationPhotoRecord> {
+  const validated = validateVerificationImageBuffer({
     buffer: params.buffer,
     declaredMimeType: params.declaredMimeType,
   });
@@ -158,47 +138,71 @@ export function uploadBusinessVerificationPhoto(params: {
   const createdAt = new Date().toISOString();
   const cleanName = sanitizeFilename(params.originalFilename);
 
-  try {
-    db.prepare(
+  const businessId = await withTransaction(async (tx) => {
+    const biz = await tx.queryOne<{ id: string; verification_status: VerificationStatus }>(
+      'SELECT id, verification_status FROM businesses WHERE organisation_id = $1 LIMIT 1',
+      [params.organisationId],
+    );
+
+    if (!biz) throw new NotFoundError('Business not found.');
+    if (biz.verification_status === 'PENDING' || biz.verification_status === 'PENDING_REVIEW') {
+      throw new ConflictError('Verification is currently under review. Modifications are locked until review finishes.');
+    }
+
+    const countRow = await tx.queryOne<{ c: number | string }>(
+      'SELECT COUNT(*)::int AS c FROM business_verification_photos WHERE business_id = $1 AND verification_id IS NULL',
+      [biz.id],
+    );
+    if (Number(countRow?.c ?? 0) >= 8) {
+      throw new AppError(400, 'TOO_MANY_DRAFT_PHOTOS', 'Remove an unused draft photo before uploading another.');
+    }
+
+    await tx.execute(
       `INSERT INTO business_verification_photos (
         id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, uploaded_by, created_at
-      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
-    ).run(id, biz.id, cleanName, saved.mimeType, saved.sizeBytes, saved.storageKey, params.userId, createdAt);
-  } catch (err) {
-    deleteVerificationImage(saved.storageKey);
-    throw err;
-  }
+      ) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8)`,
+      [id, biz.id, cleanName, validated.mimeType, validated.sizeBytes, validated.storageKey, params.userId, createdAt],
+    );
+
+    await saveVerificationImageBlob(
+      {
+        storageKey: validated.storageKey,
+        mimeType: validated.mimeType,
+        buffer: params.buffer,
+      },
+      tx,
+    );
+
+    return biz.id;
+  });
 
   return {
     id,
-    businessId: biz.id,
+    businessId,
     verificationId: null,
     originalFilename: cleanName,
-    mimeType: saved.mimeType,
-    sizeBytes: saved.sizeBytes,
+    mimeType: validated.mimeType,
+    sizeBytes: validated.sizeBytes,
     createdAt,
   };
 }
 
-export function removeBusinessVerificationPhoto(organisationId: string, photoId: string): void {
-  const row = withTransaction((db) => {
-    const found = db
-      .prepare(
-        `SELECT p.id, p.storage_key, p.verification_id, b.organisation_id, b.verification_status
-         FROM business_verification_photos p
-         JOIN businesses b ON b.id = p.business_id
-         WHERE p.id = ?
-         LIMIT 1`,
-      )
-      .get(photoId) as
-      | {
-          id: string;
-          storage_key: string;
-          verification_id: string | null;
-          organisation_id: string;
-          verification_status: VerificationStatus;
-        }
-      | undefined;
+export async function removeBusinessVerificationPhoto(organisationId: string, photoId: string): Promise<void> {
+  const row = await withTransaction(async (tx) => {
+    const found = await tx.queryOne<{
+      id: string;
+      storage_key: string;
+      verification_id: string | null;
+      organisation_id: string;
+      verification_status: VerificationStatus;
+    }>(
+      `SELECT p.id, p.storage_key, p.verification_id, b.organisation_id, b.verification_status
+       FROM business_verification_photos p
+       JOIN businesses b ON b.id = p.business_id
+       WHERE p.id = $1
+       LIMIT 1`,
+      [photoId],
+    );
 
     if (!found) throw new NotFoundError('Photograph not found.');
     if (found.organisation_id !== organisationId) {
@@ -208,18 +212,21 @@ export function removeBusinessVerificationPhoto(organisationId: string, photoId:
       throw new ConflictError('Cannot delete photographs while verification is under administrative review.');
     }
 
-    db.prepare('DELETE FROM business_verification_photos WHERE id = ?').run(photoId);
+    await tx.execute('DELETE FROM business_verification_photos WHERE id = $1', [photoId]);
     return found;
   });
 
   if (!row.verification_id) {
-    deleteVerificationImage(row.storage_key);
+    await deleteVerificationImage(row.storage_key);
   }
 }
 
-export function submitBusinessVerification(params: {
+export async function submitBusinessVerification(params: {
   organisationId: string;
   userId: string;
+  userEmail?: string;
+  userRole?: string;
+  requestId?: string;
   input: {
     businessName: string;
     businessCategory: BusinessCategoryChoice;
@@ -230,22 +237,21 @@ export function submitBusinessVerification(params: {
     pcnLicenseRef?: string;
     superintendentPharmacist?: string;
   };
-}): BusinessVerificationRecord {
+}): Promise<BusinessVerificationRecord> {
   const nowIso = new Date().toISOString();
   const uniquePhotoIds = Array.from(new Set(params.input.photoIds));
   const categoryInfo = CATEGORY_MAP[params.input.businessCategory];
 
-  const businessId = withTransaction((db) => {
-    const biz = db
-      .prepare('SELECT id, verification_status, pcn_license_ref, superintendent_pharmacist FROM businesses WHERE organisation_id = ? LIMIT 1')
-      .get(params.organisationId) as
-      | {
-          id: string;
-          verification_status: VerificationStatus;
-          pcn_license_ref: string | null;
-          superintendent_pharmacist: string | null;
-        }
-      | undefined;
+  const businessId = await withTransaction(async (tx) => {
+    const biz = await tx.queryOne<{
+      id: string;
+      verification_status: VerificationStatus;
+      pcn_license_ref: string | null;
+      superintendent_pharmacist: string | null;
+    }>(
+      'SELECT id, verification_status, pcn_license_ref, superintendent_pharmacist FROM businesses WHERE organisation_id = $1 LIMIT 1',
+      [params.organisationId],
+    );
 
     if (!biz) throw new NotFoundError('Business profile not found.');
 
@@ -256,16 +262,14 @@ export function submitBusinessVerification(params: {
       throw new ConflictError('Your business is already verified.');
     }
 
-    const placeholders = uniquePhotoIds.map(() => '?').join(',');
-    const ownedPhotos = db
-      .prepare(
-        `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, created_at
-         FROM business_verification_photos
-         WHERE id IN (${placeholders}) AND business_id = ?`,
-      )
-      .all(...uniquePhotoIds, biz.id) as Record<string, unknown>[];
+    const ownedPhotosRes = await tx.query(
+      `SELECT id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, created_at
+       FROM business_verification_photos
+       WHERE id = ANY($1::text[]) AND business_id = $2`,
+      [uniquePhotoIds, biz.id],
+    );
 
-    if (ownedPhotos.length !== uniquePhotoIds.length) {
+    if (ownedPhotosRes.rows.length !== uniquePhotoIds.length) {
       throw new AppError(
         400,
         'INVALID_VERIFICATION_PHOTOS',
@@ -277,119 +281,127 @@ export function submitBusinessVerification(params: {
     const cleanPcn = params.input.pcnLicenseRef?.trim() || biz.pcn_license_ref || '';
     const cleanPharm = params.input.superintendentPharmacist?.trim() || biz.superintendent_pharmacist || '';
 
-    db.prepare(
+    await tx.execute(
       `INSERT INTO business_verifications (
         id, business_id, submitted_business_name, submitted_category, submitted_address, submitted_area,
         submitted_phone, submitted_license_ref, submitted_pharmacist_name, submitted_by, submitted_at,
-        reviewer_id, decision_status, review_note, reviewed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PENDING', '', NULL)`,
-    ).run(
-      verificationId,
-      biz.id,
-      params.input.businessName,
-      params.input.businessCategory,
-      params.input.address,
-      params.input.area,
-      params.input.phone,
-      cleanPcn,
-      cleanPharm,
-      params.userId,
-      nowIso,
+        reviewer_id, decision_status, review_note, reviewed_at, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, 'PENDING', '', NULL, $12)`,
+      [
+        verificationId,
+        biz.id,
+        params.input.businessName,
+        params.input.businessCategory,
+        params.input.address,
+        params.input.area,
+        params.input.phone,
+        cleanPcn,
+        cleanPharm,
+        params.userId,
+        nowIso,
+        nowIso,
+      ],
     );
 
-    // Bind selected photos to this verification submission (cloning metadata row if reusing a prior submission photo)
-    for (const pRow of ownedPhotos) {
+    for (const pRow of ownedPhotosRes.rows) {
       if (pRow.verification_id === null) {
-        db.prepare('UPDATE business_verification_photos SET verification_id = ? WHERE id = ?').run(
+        await tx.execute('UPDATE business_verification_photos SET verification_id = $1 WHERE id = $2', [
           verificationId,
           String(pRow.id),
-        );
+        ]);
       } else {
-        // Photo came from an earlier REJECTED / RESUBMISSION_REQUIRED submission — preserve immutability of prior audit record
         const baseStorageKey = String(pRow.storage_key).includes('-ref-')
           ? String(pRow.storage_key).slice(String(pRow.storage_key).lastIndexOf('-ref-') + 5)
           : String(pRow.storage_key);
-        db.prepare(
+        await tx.execute(
           `INSERT INTO business_verification_photos (
             id, business_id, verification_id, original_filename, mime_type, size_bytes, storage_key, uploaded_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          crypto.randomUUID(),
-          biz.id,
-          verificationId,
-          String(pRow.original_filename),
-          String(pRow.mime_type),
-          Number(pRow.size_bytes),
-          `${crypto.randomUUID()}-ref-${baseStorageKey}`,
-          params.userId,
-          nowIso,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            crypto.randomUUID(),
+            biz.id,
+            verificationId,
+            String(pRow.original_filename),
+            String(pRow.mime_type),
+            toInt(pRow.size_bytes),
+            `${crypto.randomUUID()}-ref-${baseStorageKey}`,
+            params.userId,
+            nowIso,
+          ],
         );
       }
     }
 
-    // Update authoritative business attributes and set single source of truth verification_status = 'PENDING'
-    db.prepare(
+    await tx.execute(
       `UPDATE businesses
-       SET name = ?,
-           type = ?,
-           category_label = ?,
-           address = ?,
-           area = ?,
-           phone = ?,
-           pcn_license_ref = NULLIF(?, ''),
-           superintendent_pharmacist = NULLIF(?, ''),
+       SET name = $1,
+           type = $2,
+           category_label = $3,
+           address = $4,
+           area = $5,
+           phone = $6,
+           pcn_license_ref = NULLIF($7, ''),
+           superintendent_pharmacist = NULLIF($8, ''),
            verification_status = 'PENDING',
-           updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      params.input.businessName,
-      categoryInfo.businessType,
-      categoryInfo.categoryLabel,
-      params.input.address,
-      params.input.area,
-      params.input.phone,
-      cleanPcn,
-      cleanPharm,
-      nowIso,
-      biz.id,
+           updated_at = $9
+       WHERE id = $10`,
+      [
+        params.input.businessName,
+        categoryInfo.businessType,
+        categoryInfo.categoryLabel,
+        params.input.address,
+        params.input.area,
+        params.input.phone,
+        cleanPcn,
+        cleanPharm,
+        nowIso,
+        biz.id,
+      ],
     );
 
-    rebuildSearchIndex(db);
     return biz.id;
   });
 
-  createNotificationSafe({
+  await createNotificationSafe({
     userId: params.userId,
     title: 'Verification submitted',
     message: `${params.input.businessName} is now pending review by Nítòsí Operations.`,
     category: 'SYSTEM',
   });
 
-  return getLatestVerificationForBusiness(businessId)!;
+  await recordAuditLogSafe({
+    actorId: params.userId,
+    actorEmail: params.userEmail || '',
+    actorRole: params.userRole || 'MERCHANT_OWNER',
+    action: 'BUSINESS_VERIFICATION_SUBMITTED',
+    entityType: 'BUSINESS',
+    entityId: businessId,
+    requestId: params.requestId,
+    details: `${params.input.businessName} (${params.input.businessCategory}) submitted with ${uniquePhotoIds.length} premises photo(s).`,
+  });
+
+  return (await getLatestVerificationForBusiness(businessId))!;
 }
 
-export function getAuthorizedVerificationPhoto(
+export async function getAuthorizedVerificationPhoto(
   actor: AuthUser,
   photoId: string,
-): { buffer: Buffer; mimeType: string; filename: string } {
+): Promise<{ buffer: Buffer; mimeType: string; filename: string }> {
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT p.id, p.original_filename, p.mime_type, p.storage_key, b.organisation_id
-       FROM business_verification_photos p
-       JOIN businesses b ON b.id = p.business_id
-       WHERE p.id = ?
-       LIMIT 1`,
-    )
-    .get(photoId) as
-    | {
-        id: string;
-        original_filename: string;
-        mime_type: string;
-        storage_key: string;
-        organisation_id: string;
-      }
-    | undefined;
+  const row = await db.queryOne<{
+    id: string;
+    original_filename: string;
+    mime_type: string;
+    storage_key: string;
+    organisation_id: string;
+  }>(
+    `SELECT p.id, p.original_filename, p.mime_type, p.storage_key, b.organisation_id
+     FROM business_verification_photos p
+     JOIN businesses b ON b.id = p.business_id
+     WHERE p.id = $1
+     LIMIT 1`,
+    [photoId],
+  );
 
   if (!row) {
     throw new NotFoundError('Verification photograph not found.');
@@ -405,7 +417,7 @@ export function getAuthorizedVerificationPhoto(
     ? row.storage_key.slice(row.storage_key.lastIndexOf('-ref-') + 5)
     : row.storage_key;
 
-  const buffer = readVerificationImage(actualKey);
+  const buffer = await readVerificationImage(actualKey);
   if (!buffer) {
     throw new NotFoundError('Photograph file is no longer present in storage.');
   }

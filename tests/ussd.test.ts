@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { setTestDb, closeDb, getDb } from '../src/server/db/client';
+import { setTestDb, closeDb, getDb, toBool } from '../src/server/db/client';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import { createApiApp } from '../src/server/app';
 import { getWebhookSecret, initializeUssdBankCharge } from '../src/server/services/paymentService';
 import { normalizeNigerianPhone } from '../src/server/services/ussd/africasTalkingAdapter';
+import { createTestPgDb } from './helpers/pgTestDb';
 
 let server: http.Server;
 let baseUrl: string;
@@ -42,10 +42,10 @@ async function postUssd(
 }
 
 beforeAll(async () => {
-  const memDb = new DatabaseSync(':memory:');
-  setTestDb(memDb);
-  runMigrations(memDb);
-  seedInitialData(memDb);
+  const pgDb = await createTestPgDb();
+  setTestDb(pgDb);
+  await runMigrations(pgDb);
+  await seedInitialData(pgDb);
 
   const app = createApiApp();
   await new Promise<void>((resolve) => {
@@ -59,7 +59,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  closeDb();
+  await closeDb();
 });
 
 describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios)', () => {
@@ -163,17 +163,19 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     expect(confirmStep.body).toContain('GTBank');
 
     const db = getDb();
-    const guestUser = db
-      .prepare('SELECT * FROM users WHERE phone_normalized = ? LIMIT 1')
-      .get(normalizeNigerianPhone(phone)) as Record<string, unknown>;
+    const guestUser = (await db.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE phone_normalized = $1 LIMIT 1',
+      [normalizeNigerianPhone(phone)],
+    ))!;
     expect(guestUser).toBeTruthy();
-    expect(Number(guestUser.is_ussd_guest)).toBe(1);
+    expect(toBool(guestUser.is_ussd_guest)).toBe(true);
     expect(guestUser.email).toBeNull();
     expect(guestUser.password_hash).toBeNull();
 
-    const orderRow = db
-      .prepare('SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 1')
-      .get(String(guestUser.id)) as Record<string, unknown>;
+    const orderRow = (await db.queryOne<Record<string, unknown>>(
+      'SELECT * FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 1',
+      [String(guestUser.id)],
+    ))!;
     expect(orderRow.order_channel).toBe('USSD');
     expect(Number(orderRow.subtotal_kobo)).toBeGreaterThan(0);
     expect(Number(orderRow.total_kobo)).toBeGreaterThan(Number(orderRow.subtotal_kobo));
@@ -196,9 +198,9 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
 
   it('9, 13: existing registered customer dialing USSD gets saved address offer and order linked to their account', async () => {
     const db = getDb();
-    const ada = db
-      .prepare("SELECT id, phone, saved_address FROM users WHERE LOWER(email) = 'ada.customer@nitosi.ng' LIMIT 1")
-      .get() as { id: string; phone: string; saved_address: string };
+    const ada = (await db.queryOne<{ id: string; phone: string; saved_address: string }>(
+      "SELECT id, phone, saved_address FROM users WHERE LOWER(email) = 'ada.customer@nitosi.ng' LIMIT 1",
+    ))!;
     expect(ada.saved_address.length).toBeGreaterThan(3);
 
     const sid = 'AT-EXISTING-ADA-1';
@@ -216,9 +218,10 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     const confirmed = await postUssd({ sessionId: sid, phoneNumber: ada.phone, text: '1*jollof*1*1*1*1*1' });
     expect(confirmed.body).toMatch(/^CON Order ORD-OSG-/);
 
-    const linkedOrder = db
-      .prepare("SELECT customer_id, order_channel FROM orders WHERE idempotency_key = ? LIMIT 1")
-      .get(`ussd:${sid}`) as { customer_id: string; order_channel: string };
+    const linkedOrder = (await db.queryOne<{ customer_id: string; order_channel: string }>(
+      'SELECT customer_id, order_channel FROM orders WHERE idempotency_key = $1 LIMIT 1',
+      [`ussd:${sid}`],
+    ))!;
     expect(linkedOrder.customer_id).toBe(ada.id);
     expect(linkedOrder.order_channel).toBe('USSD');
   });
@@ -229,10 +232,10 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     // 14. Expired session blocks continuation
     const sidExp = 'AT-EXPIRED-1';
     await postUssd({ sessionId: sidExp, phoneNumber: '+2348093334455', text: '' });
-    db.prepare('UPDATE ussd_sessions SET expires_at = ? WHERE provider_session_id = ?').run(
+    await db.execute('UPDATE ussd_sessions SET expires_at = $1 WHERE provider_session_id = $2', [
       new Date(Date.now() - 60_000).toISOString(),
       sidExp,
-    );
+    ]);
     const expResp = await postUssd({ sessionId: sidExp, phoneNumber: '+2348093334455', text: '1' });
     expect(expResp.body).toMatch(/^END Your USSD session has expired/);
 
@@ -258,10 +261,10 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     expect(firstConfirm.body).toBe(replayConfirm.body);
 
     const dupOrderCount = (
-      db
-        .prepare('SELECT COUNT(*) as c FROM orders WHERE idempotency_key = ?')
-        .get(`ussd:${sidDup}`) as { c: number }
-    ).c;
+      await db.queryOne<{ c: number }>('SELECT COUNT(*)::int AS c FROM orders WHERE idempotency_key = $1', [
+        `ussd:${sidDup}`,
+      ])
+    )!.c;
     expect(dupOrderCount).toBe(1);
 
     // 16. Unknown mid-session callback recovers gracefully with END
@@ -353,14 +356,15 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
       text: '2*augmentin*1*UNIOSUN-RX-101*1*2*1',
     });
     expect(rxConfirm.body).toMatch(/^CON Order ORD-OSG-/);
-    const rxOrder = db
-      .prepare('SELECT status, prescription_reference FROM orders WHERE idempotency_key = ? LIMIT 1')
-      .get(`ussd:${sidRx}`) as { status: string; prescription_reference: string };
+    const rxOrder = (await db.queryOne<{ status: string; prescription_reference: string }>(
+      'SELECT status, prescription_reference FROM orders WHERE idempotency_key = $1 LIMIT 1',
+      [`ussd:${sidRx}`],
+    ))!;
     expect(rxOrder.status).toBe('AWAITING_PRESCRIPTION_VERIFICATION');
     expect(rxOrder.prescription_reference).toBe('UNIOSUN-RX-101');
 
     // 21. Pharmacy checkout disabled routes safely to free enquiry instead of order
-    db.prepare("UPDATE system_configurations SET value = 'false' WHERE key = 'pharmacy_online_checkout_enabled'").run();
+    await db.execute("UPDATE system_configurations SET value = 'false' WHERE key = 'pharmacy_online_checkout_enabled'");
     const sidPaused = 'AT-PHARM-PAUSED-1';
     await postUssd({ sessionId: sidPaused, phoneNumber: phone, text: '' });
     const pausedNotice = await postUssd({ sessionId: sidPaused, phoneNumber: phone, text: '2' });
@@ -370,7 +374,7 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     expect(enqPrompt.body).toContain('free pharmacist availability enquiry');
     const enqSent = await postUssd({ sessionId: sidPaused, phoneNumber: phone, text: '2*paracetamol*1*1' });
     expect(enqSent.body).toMatch(/^END Enquiry ENQ-OSG-/);
-    db.prepare("UPDATE system_configurations SET value = 'true' WHERE key = 'pharmacy_online_checkout_enabled'").run();
+    await db.execute("UPDATE system_configurations SET value = 'true' WHERE key = 'pharmacy_online_checkout_enabled'");
 
     // 20. Item goes unavailable right before confirmation -> blocked cleanly
     const sidStock = 'AT-UNAVAIL-1';
@@ -380,7 +384,7 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     await postUssd({ sessionId: sidStock, phoneNumber: phone, text: '1*jollof*1' });
     await postUssd({ sessionId: sidStock, phoneNumber: phone, text: '1*jollof*1*1' });
     await postUssd({ sessionId: sidStock, phoneNumber: phone, text: '1*jollof*1*1*2' });
-    db.prepare("UPDATE menu_items SET is_available = 0 WHERE name LIKE '%Jollof%'").run();
+    await db.execute("UPDATE menu_items SET is_available = FALSE WHERE name LIKE '%Jollof%'");
     const outOfStockRes = await postUssd({
       sessionId: sidStock,
       phoneNumber: phone,
@@ -388,9 +392,9 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     });
     expect(outOfStockRes.body).toContain('unavailable');
     expect(
-      db.prepare('SELECT id FROM orders WHERE idempotency_key = ?').get(`ussd:${sidStock}`),
+      await db.queryOne('SELECT id FROM orders WHERE idempotency_key = $1', [`ussd:${sidStock}`]),
     ).toBeUndefined();
-    db.prepare("UPDATE menu_items SET is_available = 1 WHERE name LIKE '%Jollof%'").run();
+    await db.execute("UPDATE menu_items SET is_available = TRUE WHERE name LIKE '%Jollof%'");
   });
 
   it('24-28: initiates bank USSD payment, handles live provider failure safely, and verifies idempotent/exact-amount webhooks', async () => {
@@ -415,15 +419,16 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     expect(bankInit.body).toMatch(/^END Order ORD-OSG-/);
     expect(bankInit.body).toContain('*737#');
 
-    const orderRow = db
-      .prepare('SELECT id, customer_id, total_kobo, payment_reference, payment_status FROM orders WHERE idempotency_key = ? LIMIT 1')
-      .get(`ussd:${sid}`) as {
+    const orderRow = (await db.queryOne<{
       id: string;
       customer_id: string;
       total_kobo: number;
       payment_reference: string;
       payment_status: string;
-    };
+    }>(
+      'SELECT id, customer_id, total_kobo, payment_reference, payment_status FROM orders WHERE idempotency_key = $1 LIMIT 1',
+      [`ussd:${sid}`],
+    ))!;
     expect(orderRow.payment_status).toBe('INITIALIZED');
 
     // 25. Live bank USSD provider failure leaves order unpaid (FAILED), NOT PAID
@@ -443,9 +448,10 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
           }),
       });
       expect(failedCharge.failed).toBe(true);
-      const afterFail = db
-        .prepare('SELECT payment_status FROM orders WHERE id = ?')
-        .get(orderRow.id) as { payment_status: string };
+      const afterFail = (await db.queryOne<{ payment_status: string }>(
+        'SELECT payment_status FROM orders WHERE id = $1',
+        [orderRow.id],
+      ))!;
       expect(afterFail.payment_status).toBe('FAILED');
     } finally {
       if (prevFlwKey === undefined) delete process.env.FLW_SECRET_KEY;

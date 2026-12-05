@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
-import { getDb, withTransaction } from '../db/client';
+import { getDb, toBool, withTransaction } from '../db/client';
 import { loadAuthUserById, signAuthToken } from '../middleware/auth';
 import { AppError, ConflictError, ForbiddenError, UnauthorizedError } from '../middleware/errorHandler';
 import type { AuthUser, SafeReturnRoute } from '../../shared/types';
 import { createNotificationSafe } from './jobScheduler';
 import { trackAnalyticsEvent } from './analyticsService';
+import { recordAuditLogSafe } from './adminService';
 
 const ALLOWED_RETURN_ROUTES = new Set<SafeReturnRoute>([
   'home',
@@ -21,6 +22,10 @@ export function normalizeSafeReturnRoute(raw?: string | null): SafeReturnRoute {
     return raw as SafeReturnRoute;
   }
   return 'home';
+}
+
+export function hashOAuthCode(code: string): string {
+  return crypto.createHash('sha256').update(code).digest('hex');
 }
 
 export function getGoogleOAuthDiagnostics(): {
@@ -174,6 +179,7 @@ export interface VerifiedGoogleIdentity {
 export interface GoogleOAuthDeps {
   fetchFn?: typeof fetch;
   verifyIdTokenFn?: (idToken: string, expectedNonce: string, expectedClientId: string) => Promise<VerifiedGoogleIdentity>;
+  requestId?: string;
 }
 
 interface GoogleJwk extends crypto.JsonWebKey {
@@ -303,12 +309,12 @@ export async function verifyGoogleIdTokenWithJwks(
   };
 }
 
-export function createGoogleAuthUrl(params: {
+export async function createGoogleAuthUrl(params: {
   redirectUri: string;
   returnRoute?: string | null;
   intentId?: string | null;
   flowMode?: 'popup' | 'redirect';
-}): { url: string; state: string } {
+}): Promise<{ url: string; state: string }> {
   const diag = getGoogleOAuthDiagnostics();
   const creds = getGoogleOAuthCredentials();
   if (!creds) {
@@ -324,33 +330,25 @@ export function createGoogleAuthUrl(params: {
   const nonce = crypto.randomBytes(24).toString('base64url');
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
   const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const expiresAtIso = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAtIso = new Date(nowMs + 10 * 60 * 1000).toISOString();
 
   const safeRoute = normalizeSafeReturnRoute(params.returnRoute);
+  const flowMode = params.flowMode === 'redirect' ? 'redirect' : 'popup';
   let validIntentId: string | null = null;
   if (params.intentId) {
-    const intentRow = db.prepare('SELECT id FROM purchase_intents WHERE id = ? LIMIT 1').get(params.intentId) as
-      | { id: string }
-      | undefined;
+    const intentRow = await db.queryOne<{ id: string }>('SELECT id FROM purchase_intents WHERE id = $1 LIMIT 1', [
+      params.intentId,
+    ]);
     if (intentRow) validIntentId = intentRow.id;
   }
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO oauth_states (
       state, nonce, code_verifier, redirect_uri, return_route, intent_id, flow_mode, expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    state,
-    nonce,
-    codeVerifier,
-    params.redirectUri,
-    safeRoute,
-    validIntentId,
-    params.flowMode === 'redirect' ? 'redirect' : 'popup',
-    expiresAtIso,
-    nowIso,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [state, nonce, codeVerifier, params.redirectUri, safeRoute, validIntentId, flowMode, expiresAtIso, nowIso],
   );
 
   const authParams = new URLSearchParams({
@@ -401,6 +399,14 @@ export async function handleGoogleCallback(
   const db = getDb();
   const stateParam = typeof query.state === 'string' ? query.state.trim() : '';
   if (!stateParam) {
+    await recordAuditLogSafe({
+      action: 'GOOGLE_AUTH_FAILURE',
+      entityType: 'OAUTH',
+      entityId: 'missing_state',
+      outcome: 'FAILURE',
+      requestId: deps.requestId,
+      details: 'Missing OAuth state parameter on callback.',
+    });
     return {
       status: 'ERROR',
       intentId: null,
@@ -410,62 +416,78 @@ export async function handleGoogleCallback(
     };
   }
 
-  const nowIso = new Date().toISOString();
-  const stateRow = withTransaction((txDb) => {
-    const row = txDb
-      .prepare('SELECT * FROM oauth_states WHERE state = ? LIMIT 1')
-      .get(stateParam) as
-      | {
-          state: string;
-          nonce: string;
-          code_verifier: string;
-          redirect_uri: string;
-          return_route: string;
-          intent_id: string | null;
-          flow_mode: 'popup' | 'redirect';
-          expires_at: string;
-          consumed_at: string | null;
-        }
-      | undefined;
+  // Atomic single-statement consumption of persisted OAuth state in PostgreSQL
+  const consumedState = await db.queryOne<{
+    state: string;
+    nonce: string;
+    code_verifier: string;
+    redirect_uri: string;
+    return_route: string;
+    intent_id: string | null;
+    flow_mode: 'popup' | 'redirect';
+  }>(
+    `UPDATE oauth_states
+     SET consumed_at = NOW()
+     WHERE state = $1 AND consumed_at IS NULL AND expires_at > NOW()
+     RETURNING state, nonce, code_verifier, redirect_uri, return_route, intent_id, flow_mode`,
+    [stateParam],
+  );
 
-    if (!row || row.consumed_at) {
-      return null;
-    }
-    if (new Date(row.expires_at).getTime() <= Date.now()) {
-      txDb.prepare('UPDATE oauth_states SET consumed_at = ? WHERE state = ?').run(nowIso, row.state);
-      return 'EXPIRED' as const;
-    }
-    txDb.prepare('UPDATE oauth_states SET consumed_at = ? WHERE state = ?').run(nowIso, row.state);
-    return row;
-  });
+  if (!consumedState) {
+    const existing = await db.queryOne<{ consumed_at: string | null; expires_at: string; flow_mode: 'popup' | 'redirect' }>(
+      'SELECT consumed_at, expires_at, flow_mode FROM oauth_states WHERE state = $1 LIMIT 1',
+      [stateParam],
+    );
 
-  if (!stateRow) {
+    const isExpired = Boolean(existing && !existing.consumed_at && new Date(existing.expires_at).getTime() <= Date.now());
+    await recordAuditLogSafe({
+      action: 'GOOGLE_AUTH_FAILURE',
+      entityType: 'OAUTH',
+      entityId: existing ? (isExpired ? 'expired_state' : 'replayed_state') : 'invalid_state',
+      outcome: 'FAILURE',
+      requestId: deps.requestId,
+      details: isExpired
+        ? 'Google OAuth state expired before callback.'
+        : existing
+          ? 'Google OAuth state replay attempt blocked.'
+          : 'Invalid or unknown Google OAuth state.',
+    });
+
+    if (isExpired) {
+      return {
+        status: 'ERROR',
+        intentId: null,
+        returnRoute: 'home',
+        flowMode: existing?.flow_mode === 'redirect' ? 'redirect' : 'popup',
+        message: 'Google sign-in timed out. Please try again.',
+      };
+    }
+
     return {
       status: 'ERROR',
       intentId: null,
       returnRoute: 'home',
-      flowMode: 'popup',
+      flowMode: existing?.flow_mode === 'redirect' ? 'redirect' : 'popup',
       message: 'This Google sign-in link has already been used or is invalid. Please try again.',
     };
   }
-  if (stateRow === 'EXPIRED') {
-    return {
-      status: 'ERROR',
-      intentId: null,
-      returnRoute: 'home',
-      flowMode: 'popup',
-      message: 'Google sign-in timed out. Please try again.',
-    };
-  }
 
-  const safeRoute = normalizeSafeReturnRoute(stateRow.return_route);
-  const flowMode = stateRow.flow_mode === 'redirect' ? 'redirect' : 'popup';
+  const safeRoute = normalizeSafeReturnRoute(consumedState.return_route);
+  const flowMode = consumedState.flow_mode === 'redirect' ? 'redirect' : 'popup';
 
   if (query.error) {
+    await recordAuditLogSafe({
+      action: 'GOOGLE_AUTH_FAILURE',
+      entityType: 'OAUTH',
+      entityId: String(query.error),
+      outcome: 'FAILURE',
+      requestId: deps.requestId,
+      details: `Google returned OAuth error: ${query.error}`,
+    });
     if (query.error === 'access_denied') {
       return {
         status: 'CANCELLED',
-        intentId: stateRow.intent_id,
+        intentId: consumedState.intent_id,
         returnRoute: safeRoute,
         flowMode,
         message: 'Google sign-in was cancelled. Your selection is still right here.',
@@ -473,7 +495,7 @@ export async function handleGoogleCallback(
     }
     return {
       status: 'ERROR',
-      intentId: stateRow.intent_id,
+      intentId: consumedState.intent_id,
       returnRoute: safeRoute,
       flowMode,
       message: `Google sign-in could not complete (${query.error}).`,
@@ -482,9 +504,17 @@ export async function handleGoogleCallback(
 
   const codeParam = typeof query.code === 'string' ? query.code.trim() : '';
   if (!codeParam) {
+    await recordAuditLogSafe({
+      action: 'GOOGLE_AUTH_FAILURE',
+      entityType: 'OAUTH',
+      entityId: 'missing_code',
+      outcome: 'FAILURE',
+      requestId: deps.requestId,
+      details: 'Google authorization code missing on callback.',
+    });
     return {
       status: 'ERROR',
-      intentId: stateRow.intent_id,
+      intentId: consumedState.intent_id,
       returnRoute: safeRoute,
       flowMode,
       message: 'Google authorization code missing.',
@@ -495,7 +525,7 @@ export async function handleGoogleCallback(
   if (!creds) {
     return {
       status: 'ERROR',
-      intentId: stateRow.intent_id,
+      intentId: consumedState.intent_id,
       returnRoute: safeRoute,
       flowMode,
       message: 'Google Sign-In credentials are not configured on the server.',
@@ -511,9 +541,9 @@ export async function handleGoogleCallback(
         code: codeParam,
         client_id: creds.clientId,
         client_secret: creds.clientSecret,
-        redirect_uri: stateRow.redirect_uri,
+        redirect_uri: consumedState.redirect_uri,
         grant_type: 'authorization_code',
-        code_verifier: stateRow.code_verifier,
+        code_verifier: consumedState.code_verifier,
       }).toString(),
     });
 
@@ -521,7 +551,7 @@ export async function handleGoogleCallback(
     if (!tokenRes.ok || !tokenJson.id_token) {
       if (tokenJson.error === 'redirect_uri_mismatch') {
         throw new UnauthorizedError(
-          `Google redirect URI mismatch (${stateRow.redirect_uri}). Add this exact callback URI to Google Cloud Console.`,
+          `Google redirect URI mismatch (${consumedState.redirect_uri}). Add this exact callback URI to Google Cloud Console.`,
         );
       }
       if (tokenJson.error === 'invalid_client') {
@@ -533,48 +563,53 @@ export async function handleGoogleCallback(
     }
 
     const identity = deps.verifyIdTokenFn
-      ? await deps.verifyIdTokenFn(tokenJson.id_token, stateRow.nonce, creds.clientId)
-      : await verifyGoogleIdTokenWithJwks(tokenJson.id_token, stateRow.nonce, creds.clientId, fetchFn);
+      ? await deps.verifyIdTokenFn(tokenJson.id_token, consumedState.nonce, creds.clientId)
+      : await verifyGoogleIdTokenWithJwks(tokenJson.id_token, consumedState.nonce, creds.clientId, fetchFn);
 
     if (!identity.emailVerified) {
       throw new ForbiddenError('Please verify your Google email address before signing in to Nítòsí.');
     }
 
-    const result = withTransaction((txDb) => {
+    const result = await withTransaction(async (tx) => {
       const txNow = new Date().toISOString();
       let userId: string | null = null;
       let isNewAccount = false;
       let linkedExistingAccount = false;
 
-      // 1. Check existing linked Google OAuth account by provider + subject
-      const existingOauth = txDb
-        .prepare("SELECT id, user_id FROM oauth_accounts WHERE provider = 'GOOGLE' AND provider_subject = ? LIMIT 1")
-        .get(identity.sub) as { id: string; user_id: string } | undefined;
+      const existingOauth = await tx.queryOne<{ id: string; user_id: string }>(
+        "SELECT id, user_id FROM oauth_accounts WHERE provider = 'GOOGLE' AND provider_subject = $1 LIMIT 1",
+        [identity.sub],
+      );
 
       if (existingOauth) {
-        const userRow = txDb
-          .prepare('SELECT id, is_suspended FROM users WHERE id = ? LIMIT 1')
-          .get(existingOauth.user_id) as { id: string; is_suspended: number } | undefined;
-        if (!userRow || userRow.is_suspended === 1) {
+        const userRow = await tx.queryOne<{ id: string; is_suspended: boolean | number }>(
+          'SELECT id, is_suspended FROM users WHERE id = $1 LIMIT 1',
+          [existingOauth.user_id],
+        );
+        if (!userRow || toBool(userRow.is_suspended)) {
           throw new ForbiddenError('This account has been suspended by Nítòsí Operations.');
         }
         userId = userRow.id;
-        txDb
-          .prepare('UPDATE oauth_accounts SET email = ?, avatar_url = ?, updated_at = ? WHERE id = ?')
-          .run(identity.email, identity.picture || null, txNow, existingOauth.id);
+        await tx.execute('UPDATE oauth_accounts SET email = $1, avatar_url = $2, updated_at = $3 WHERE id = $4', [
+          identity.email,
+          identity.picture || null,
+          txNow,
+          existingOauth.id,
+        ]);
       } else {
-        // 2. Check existing account by verified email (preserves role, no duplicate account)
-        const existingUser = txDb
-          .prepare('SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1')
-          .get(identity.email) as { id: string; role: string; is_suspended: number } | undefined;
+        const existingUser = await tx.queryOne<{ id: string; role: string; is_suspended: boolean | number }>(
+          'SELECT id, role, is_suspended FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+          [identity.email],
+        );
 
         if (existingUser) {
-          if (existingUser.is_suspended === 1) {
+          if (toBool(existingUser.is_suspended)) {
             throw new ForbiddenError('This account has been suspended by Nítòsí Operations.');
           }
-          const boundGoogle = txDb
-            .prepare("SELECT provider_subject FROM oauth_accounts WHERE user_id = ? AND provider = 'GOOGLE' LIMIT 1")
-            .get(existingUser.id) as { provider_subject: string } | undefined;
+          const boundGoogle = await tx.queryOne<{ provider_subject: string }>(
+            "SELECT provider_subject FROM oauth_accounts WHERE user_id = $1 AND provider = 'GOOGLE' LIMIT 1",
+            [existingUser.id],
+          );
           if (boundGoogle && boundGoogle.provider_subject !== identity.sub) {
             throw new ForbiddenError(
               'This account is already linked to a different Google identity. Sign in with that Google account or email password.',
@@ -583,12 +618,10 @@ export async function handleGoogleCallback(
           userId = existingUser.id;
           linkedExistingAccount = true;
           if (!boundGoogle) {
-            txDb
-              .prepare(
-                `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
-                 VALUES (?, ?, 'GOOGLE', ?, ?, 1, ?, ?, ?)`,
-              )
-              .run(
+            await tx.execute(
+              `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
+               VALUES ($1, $2, 'GOOGLE', $3, $4, TRUE, $5, $6, $7)`,
+              [
                 crypto.randomUUID(),
                 existingUser.id,
                 identity.sub,
@@ -596,74 +629,69 @@ export async function handleGoogleCallback(
                 identity.picture || null,
                 txNow,
                 txNow,
-              );
+              ],
+            );
           }
         } else {
-          // 3. Create brand new user strictly as CUSTOMER
           userId = crypto.randomUUID();
           isNewAccount = true;
-          txDb
-            .prepare(
-              `INSERT INTO users (
-                id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
-              ) VALUES (?, ?, '!OAUTH_GOOGLE_ONLY!', ?, '', 'CUSTOMER', 'Oke-Fia', '', ?, ?)`,
-            )
-            .run(userId, identity.email, identity.name, txNow, txNow);
+          await tx.execute(
+            `INSERT INTO users (
+              id, email, password_hash, full_name, phone, role, default_area, saved_address, created_at, updated_at
+            ) VALUES ($1, $2, '!OAUTH_GOOGLE_ONLY!', $3, '', 'CUSTOMER', 'Oke-Fia', '', $4, $5)`,
+            [userId, identity.email, identity.name, txNow, txNow],
+          );
 
-          txDb
-            .prepare(
-              `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
-               VALUES (?, ?, 'GOOGLE', ?, ?, 1, ?, ?, ?)`,
-            )
-            .run(
-              crypto.randomUUID(),
-              userId,
-              identity.sub,
-              identity.email,
-              identity.picture || null,
-              txNow,
-              txNow,
-            );
-
-          createNotificationSafe({
-            userId,
-            title: 'Welcome to Nítòsí Osogbo',
-            message: 'Your Google account is ready. Add a phone number at checkout so riders and pharmacists can reach you.',
-            category: 'SYSTEM',
-          });
+          await tx.execute(
+            `INSERT INTO oauth_accounts (id, user_id, provider, provider_subject, email, email_verified, avatar_url, created_at, updated_at)
+             VALUES ($1, $2, 'GOOGLE', $3, $4, TRUE, $5, $6, $7)`,
+            [crypto.randomUUID(), userId, identity.sub, identity.email, identity.picture || null, txNow, txNow],
+          );
         }
       }
 
-      // Bind any unowned pre-auth purchase intent to the authenticated user
-      if (stateRow.intent_id) {
-        txDb
-          .prepare('UPDATE purchase_intents SET user_id = COALESCE(user_id, ?), updated_at = ? WHERE id = ?')
-          .run(userId, txNow, stateRow.intent_id);
+      if (consumedState.intent_id) {
+        await tx.execute('UPDATE purchase_intents SET user_id = COALESCE(user_id, $1), updated_at = $2 WHERE id = $3', [
+          userId,
+          txNow,
+          consumedState.intent_id,
+        ]);
       }
 
-      const handoffCode = crypto.randomBytes(24).toString('base64url');
+      // Generate opaque cryptographically random single-use handoff token & store ONLY SHA-256 hash in PG
+      const handoffCode = crypto.randomBytes(32).toString('base64url');
+      const codeHash = hashOAuthCode(handoffCode);
       const handoffExpires = new Date(Date.now() + 2 * 60 * 1000).toISOString();
-      txDb
-        .prepare(
-          `INSERT INTO oauth_handoffs (
-            code, user_id, intent_id, return_route, is_new_account, linked_existing_account, expires_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          handoffCode,
+
+      await tx.execute(
+        `INSERT INTO oauth_handoffs (
+          code_hash, user_id, intent_id, return_route, is_new_account, linked_existing_account, expires_at, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          codeHash,
           userId,
-          stateRow.intent_id,
+          consumedState.intent_id,
           safeRoute,
-          isNewAccount ? 1 : 0,
-          linkedExistingAccount ? 1 : 0,
+          isNewAccount,
+          linkedExistingAccount,
           handoffExpires,
           txNow,
-        );
+        ],
+      );
 
       return { handoffCode, userId, isNewAccount, linkedExistingAccount };
     });
 
-    trackAnalyticsEvent('google_auth_completed', 'CUSTOMER', {
+    if (result.isNewAccount) {
+      await createNotificationSafe({
+        userId: result.userId,
+        title: 'Welcome to Nítòsí Osogbo',
+        message: 'Your Google account is ready. Add a phone number at checkout so riders and pharmacists can reach you.',
+        category: 'SYSTEM',
+      });
+    }
+
+    await trackAnalyticsEvent('google_auth_completed', 'CUSTOMER', {
       isNewAccount: result.isNewAccount,
       linkedExistingAccount: result.linkedExistingAccount,
     });
@@ -671,15 +699,23 @@ export async function handleGoogleCallback(
     return {
       status: 'SUCCESS',
       handoffCode: result.handoffCode,
-      intentId: stateRow.intent_id,
+      intentId: consumedState.intent_id,
       returnRoute: safeRoute,
       flowMode,
     };
   } catch (err) {
+    await recordAuditLogSafe({
+      action: 'GOOGLE_AUTH_FAILURE',
+      entityType: 'OAUTH',
+      entityId: consumedState.state,
+      outcome: 'FAILURE',
+      requestId: deps.requestId,
+      details: err instanceof AppError ? err.message : 'Google token exchange failed.',
+    });
     const msg = err instanceof AppError ? err.message : 'Unable to complete Google sign-in right now.';
     return {
       status: 'ERROR',
-      intentId: stateRow.intent_id,
+      intentId: consumedState.intent_id,
       returnRoute: safeRoute,
       flowMode,
       message: msg,
@@ -687,58 +723,95 @@ export async function handleGoogleCallback(
   }
 }
 
-export function exchangeGoogleHandoff(code: string): {
+export async function exchangeGoogleHandoff(
+  code: string,
+  requestId?: string,
+): Promise<{
   token: string;
   user: AuthUser;
   intentId: string | null;
   returnRoute: SafeReturnRoute;
   isNewAccount: boolean;
   linkedExistingAccount: boolean;
-} {
+}> {
   const trimmed = code.trim();
   if (!trimmed) {
     throw new UnauthorizedError('Missing sign-in exchange code.');
   }
 
-  const nowIso = new Date().toISOString();
-  const handoff = withTransaction((db) => {
-    const row = db
-      .prepare('SELECT * FROM oauth_handoffs WHERE code = ? LIMIT 1')
-      .get(trimmed) as
-      | {
-          code: string;
-          user_id: string;
-          intent_id: string | null;
-          return_route: string;
-          is_new_account: number;
-          linked_existing_account: number;
-          expires_at: string;
-          consumed_at: string | null;
-        }
-      | undefined;
+  const db = getDb();
+  const codeHash = hashOAuthCode(trimmed);
 
-    if (!row || row.consumed_at) {
-      throw new UnauthorizedError('This sign-in code is invalid or has already been used.');
-    }
-    if (new Date(row.expires_at).getTime() <= Date.now()) {
+  // Atomic single-statement PG UPDATE prevents concurrent double-consumption race conditions
+  const consumed = await db.queryOne<{
+    code_hash: string;
+    user_id: string;
+    intent_id: string | null;
+    return_route: string;
+    is_new_account: boolean | number;
+    linked_existing_account: boolean | number;
+  }>(
+    `UPDATE oauth_handoffs
+     SET consumed_at = NOW()
+     WHERE code_hash = $1 AND consumed_at IS NULL AND expires_at > NOW()
+     RETURNING code_hash, user_id, intent_id, return_route, is_new_account, linked_existing_account`,
+    [codeHash],
+  );
+
+  if (!consumed) {
+    const existing = await db.queryOne<{
+      user_id: string;
+      consumed_at: string | null;
+      expires_at: string;
+    }>('SELECT user_id, consumed_at, expires_at FROM oauth_handoffs WHERE code_hash = $1 LIMIT 1', [codeHash]);
+
+    const isExpired = Boolean(existing && !existing.consumed_at && new Date(existing.expires_at).getTime() <= Date.now());
+    await recordAuditLogSafe({
+      actorId: existing?.user_id || 'anonymous',
+      action: 'GOOGLE_AUTH_FAILURE',
+      entityType: 'OAUTH_HANDOFF',
+      entityId: isExpired ? 'expired_handoff' : existing ? 'replayed_handoff' : 'invalid_handoff',
+      outcome: 'FAILURE',
+      requestId,
+      details: isExpired
+        ? 'OAuth handoff exchange expired before redemption.'
+        : existing
+          ? 'Duplicate or replayed OAuth handoff exchange blocked.'
+          : 'Invalid OAuth handoff code rejected.',
+    });
+
+    if (isExpired) {
       throw new ConflictError('Sign-in session expired. Please sign in with Google again.');
     }
-    db.prepare('UPDATE oauth_handoffs SET consumed_at = ? WHERE code = ?').run(nowIso, row.code);
-    return row;
-  });
+    throw new UnauthorizedError('This sign-in code is invalid or has already been used.');
+  }
 
-  const user = loadAuthUserById(handoff.user_id);
+  const user = await loadAuthUserById(consumed.user_id);
   if (!user) {
     throw new ForbiddenError('Unable to sign in: account is unavailable or suspended.');
   }
 
-  const token = signAuthToken(user.id, user.role);
+  const token = await signAuthToken(user.id, user.role);
+  await recordAuditLogSafe({
+    actor: user,
+    action: 'GOOGLE_AUTH_SUCCESS',
+    entityType: 'USER',
+    entityId: user.id,
+    outcome: 'SUCCESS',
+    requestId,
+    details: toBool(consumed.is_new_account)
+      ? 'Google Sign-In completed (new account)'
+      : toBool(consumed.linked_existing_account)
+        ? 'Google Sign-In completed (linked existing account)'
+        : 'Google Sign-In completed',
+  });
+
   return {
     token,
     user,
-    intentId: handoff.intent_id,
-    returnRoute: normalizeSafeReturnRoute(handoff.return_route),
-    isNewAccount: handoff.is_new_account === 1,
-    linkedExistingAccount: handoff.linked_existing_account === 1,
+    intentId: consumed.intent_id,
+    returnRoute: normalizeSafeReturnRoute(consumed.return_route),
+    isNewAccount: toBool(consumed.is_new_account),
+    linkedExistingAccount: toBool(consumed.linked_existing_account),
   };
 }

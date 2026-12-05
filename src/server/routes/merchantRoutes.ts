@@ -2,7 +2,7 @@ import express, { Router } from 'express';
 import { z } from 'zod';
 import { requireMerchantTenant } from '../middleware/auth';
 import { rateLimit } from '../middleware/rateLimit';
-import { AppError } from '../middleware/errorHandler';
+import { AppError, asyncHandler } from '../middleware/errorHandler';
 import {
   createMenuItemSchema,
   createPharmacyProductSchema,
@@ -41,26 +41,26 @@ const verificationWriteLimiter = rateLimit({
   maxRequests: 25,
 });
 
-merchantRouter.get('/workspace', (req, res, next) => {
-  try {
+merchantRouter.get(
+  '/workspace',
+  asyncHandler(async (req, res) => {
     const { organisationId } = requireMerchantTenant(req);
-    const workspace = getMerchantBusiness(organisationId);
-    const enquiries = listMerchantEnquiries(organisationId);
-    const orders = listMerchantOrders(organisationId);
+    const [workspace, enquiries, orders] = await Promise.all([
+      getMerchantBusiness(organisationId),
+      listMerchantEnquiries(organisationId),
+      listMerchantOrders(organisationId),
+    ]);
     res.json({ ...workspace, enquiries, orders });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.get('/verification', (req, res, next) => {
-  try {
+merchantRouter.get(
+  '/verification',
+  asyncHandler(async (req, res) => {
     const { organisationId } = requireMerchantTenant(req);
-    res.json(getMerchantVerificationWorkspace(organisationId));
-  } catch (err) {
-    next(err);
-  }
-});
+    res.json(await getMerchantVerificationWorkspace(organisationId));
+  }),
+);
 
 merchantRouter.post(
   '/verification/photos',
@@ -69,67 +69,67 @@ merchantRouter.post(
     type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'],
     limit: MAX_VERIFICATION_IMAGE_BYTES + 1024,
   }),
-  (req, res, next) => {
-    try {
-      const { user, organisationId } = requireMerchantTenant(req);
-      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-        throw new AppError(
-          400,
-          'INVALID_IMAGE_UPLOAD',
-          'Upload a valid JPEG, PNG, or WebP photograph (up to 5 MB).',
-        );
-      }
-      const rawName = req.headers['x-filename'];
-      const filename =
-        typeof rawName === 'string' && rawName.trim()
-          ? decodeURIComponent(rawName.trim())
-          : 'premises.jpg';
-
-      const photo = uploadBusinessVerificationPhoto({
-        organisationId,
-        userId: user.id,
-        buffer: req.body,
-        declaredMimeType: typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
-        originalFilename: filename,
-      });
-      res.status(201).json({ photo });
-    } catch (err) {
-      next(err);
-    }
-  },
-);
-
-merchantRouter.delete('/verification/photos/:id', verificationWriteLimiter, (req, res, next) => {
-  try {
-    const { organisationId } = requireMerchantTenant(req);
-    removeBusinessVerificationPhoto(organisationId, String(req.params.id));
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
-
-merchantRouter.post('/verification', verificationWriteLimiter, (req, res, next) => {
-  try {
+  asyncHandler(async (req, res) => {
     const { user, organisationId } = requireMerchantTenant(req);
-    const input = submitBusinessVerificationSchema.parse(req.body);
-    const verification = submitBusinessVerification({
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      throw new AppError(
+        400,
+        'INVALID_IMAGE_UPLOAD',
+        'Upload a valid JPEG, PNG, or WebP photograph (up to 5 MB).',
+      );
+    }
+    const rawName = req.headers['x-filename'];
+    const filename =
+      typeof rawName === 'string' && rawName.trim()
+        ? decodeURIComponent(rawName.trim())
+        : 'premises.jpg';
+
+    const photo = await uploadBusinessVerificationPhoto({
       organisationId,
       userId: user.id,
+      buffer: req.body,
+      declaredMimeType: typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+      originalFilename: filename,
+    });
+    res.status(201).json({ photo });
+  }),
+);
+
+merchantRouter.delete(
+  '/verification/photos/:id',
+  verificationWriteLimiter,
+  asyncHandler(async (req, res) => {
+    const { organisationId } = requireMerchantTenant(req);
+    await removeBusinessVerificationPhoto(organisationId, String(req.params.id));
+    res.json({ ok: true });
+  }),
+);
+
+merchantRouter.post(
+  '/verification',
+  verificationWriteLimiter,
+  asyncHandler(async (req, res) => {
+    const { user, organisationId } = requireMerchantTenant(req);
+    const input = submitBusinessVerificationSchema.parse(req.body);
+    const verification = await submitBusinessVerification({
+      organisationId,
+      userId: user.id,
+      userEmail: user.email,
+      userRole: user.role,
+      requestId: req.requestId,
       input,
     });
-    const workspace = getMerchantBusiness(organisationId);
+    const workspace = await getMerchantBusiness(organisationId);
     res.status(200).json({ verification, business: workspace.business });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.patch('/profile', (req, res, next) => {
-  try {
+merchantRouter.patch(
+  '/profile',
+  asyncHandler(async (req, res) => {
     const { organisationId } = requireMerchantTenant(req);
     const input = updateBusinessProfileSchema.parse(req.body);
-    const business = updateMerchantBusinessProfile(organisationId, {
+    const business = await updateMerchantBusinessProfile(organisationId, {
       tagline: input.tagline,
       description: input.description,
       phone: input.phone,
@@ -138,44 +138,45 @@ merchantRouter.patch('/profile', (req, res, next) => {
       area: input.area,
     });
     res.json({ business });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.put('/hours', (req, res, next) => {
-  try {
+merchantRouter.put(
+  '/hours',
+  asyncHandler(async (req, res) => {
     const { organisationId } = requireMerchantTenant(req);
     const input = updateBusinessHoursSchema.parse(req.body);
-    const business = updateMerchantBusinessHours(organisationId, input.hours as BusinessHour[]);
+    const business = await updateMerchantBusinessHours(organisationId, input.hours as BusinessHour[]);
     res.json({ business });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.post('/pharmacy-products', (req, res, next) => {
-  try {
-    const { organisationId } = requireMerchantTenant(req);
+merchantRouter.post(
+  '/pharmacy-products',
+  asyncHandler(async (req, res) => {
+    const { user, organisationId } = requireMerchantTenant(req);
     const input = createPharmacyProductSchema.parse(req.body);
-    const product = upsertMerchantPharmacyProduct(organisationId, {
-      name: input.name,
-      brand: input.brand,
-      genericName: input.genericName,
-      description: input.description,
-      strengthOrPack: input.strengthOrPack,
-      category: input.category,
-      requiresPharmacistReview: input.requiresPharmacistReview,
-      availabilityConfidence: input.availabilityConfidence,
-      indicativePriceNaira: input.indicativePriceNaira,
-      stockQuantity: input.stockQuantity,
-      notes: input.notes,
-    });
+    const product = await upsertMerchantPharmacyProduct(
+      organisationId,
+      {
+        name: input.name,
+        brand: input.brand,
+        genericName: input.genericName,
+        description: input.description,
+        strengthOrPack: input.strengthOrPack,
+        category: input.category,
+        requiresPharmacistReview: input.requiresPharmacistReview,
+        availabilityConfidence: input.availabilityConfidence,
+        indicativePriceNaira: input.indicativePriceNaira,
+        stockQuantity: input.stockQuantity,
+        notes: input.notes,
+      },
+      user,
+      req.requestId,
+    );
     res.status(201).json({ product });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
 const confidenceSchema = z.object({
   availabilityConfidence: z.enum([
@@ -187,57 +188,62 @@ const confidenceSchema = z.object({
   stockQuantity: z.number().int().min(0).max(5000).optional(),
 });
 
-merchantRouter.patch('/pharmacy-products/:id/confidence', (req, res, next) => {
-  try {
-    const { organisationId } = requireMerchantTenant(req);
+merchantRouter.patch(
+  '/pharmacy-products/:id/confidence',
+  asyncHandler(async (req, res) => {
+    const { user, organisationId } = requireMerchantTenant(req);
     const parsed = confidenceSchema.parse(req.body);
-    updatePharmacyProductConfidence(
+    await updatePharmacyProductConfidence(
       organisationId,
       String(req.params.id),
       parsed.availabilityConfidence,
       parsed.stockQuantity,
+      user,
+      req.requestId,
     );
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.post('/menu-items', (req, res, next) => {
-  try {
-    const { organisationId } = requireMerchantTenant(req);
+merchantRouter.post(
+  '/menu-items',
+  asyncHandler(async (req, res) => {
+    const { user, organisationId } = requireMerchantTenant(req);
     const input = createMenuItemSchema.parse(req.body);
-    const item = createMerchantMenuItem(organisationId, {
-      menuCategory: input.menuCategory,
-      name: input.name,
-      description: input.description,
-      priceNaira: input.priceNaira,
-      prepTimeMinutes: input.prepTimeMinutes,
-      isAvailable: input.isAvailable,
-      dietaryNote: input.dietaryNote,
-    });
+    const item = await createMerchantMenuItem(
+      organisationId,
+      {
+        menuCategory: input.menuCategory,
+        name: input.name,
+        description: input.description,
+        priceNaira: input.priceNaira,
+        prepTimeMinutes: input.prepTimeMinutes,
+        isAvailable: input.isAvailable,
+        dietaryNote: input.dietaryNote,
+      },
+      user,
+      req.requestId,
+    );
     res.status(201).json({ item });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.patch('/menu-items/:id/availability', (req, res, next) => {
-  try {
-    const { organisationId } = requireMerchantTenant(req);
+merchantRouter.patch(
+  '/menu-items/:id/availability',
+  asyncHandler(async (req, res) => {
+    const { user, organisationId } = requireMerchantTenant(req);
     const { isAvailable } = z.object({ isAvailable: z.boolean() }).parse(req.body);
-    toggleMenuItemAvailability(organisationId, String(req.params.id), isAvailable);
+    await toggleMenuItemAvailability(organisationId, String(req.params.id), isAvailable, user, req.requestId);
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.post('/enquiries/:id/respond', (req, res, next) => {
-  try {
+merchantRouter.post(
+  '/enquiries/:id/respond',
+  asyncHandler(async (req, res) => {
     const { user, organisationId } = requireMerchantTenant(req);
     const input = respondEnquirySchema.parse(req.body);
-    const enquiry = respondToEnquiry(user, organisationId, String(req.params.id), {
+    const enquiry = await respondToEnquiry(user, organisationId, String(req.params.id), {
       status: input.status,
       quotedPriceNaira: input.quotedPriceNaira,
       collectionReadyText: input.collectionReadyText,
@@ -245,28 +251,25 @@ merchantRouter.post('/enquiries/:id/respond', (req, res, next) => {
       pharmacistNote: input.pharmacistNote,
     });
     res.json({ enquiry });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
-merchantRouter.post('/orders/:id/status', (req, res, next) => {
-  try {
+merchantRouter.post(
+  '/orders/:id/status',
+  asyncHandler(async (req, res) => {
     const { user, organisationId } = requireMerchantTenant(req);
     const input = updateOrderStatusSchema.parse(req.body);
-    const order = transitionMerchantOrderStatus(
+    const order = await transitionMerchantOrderStatus(
       user,
       organisationId,
       String(req.params.id),
       input.nextStatus,
       input.note,
-      { verifyPrescription: input.verifyPrescription },
+      { verifyPrescription: input.verifyPrescription, requestId: req.requestId },
     );
     res.json({ order });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
 
 const deliveryUpdateSchema = z.object({
   status: z.enum(['REQUESTED', 'ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'DELIVERED', 'ISSUE_REPORTED']),
@@ -275,13 +278,12 @@ const deliveryUpdateSchema = z.object({
   issueReport: z.string().trim().max(240).optional(),
 });
 
-merchantRouter.post('/orders/:id/delivery', (req, res, next) => {
-  try {
+merchantRouter.post(
+  '/orders/:id/delivery',
+  asyncHandler(async (req, res) => {
     const { user } = requireMerchantTenant(req);
     const input = deliveryUpdateSchema.parse(req.body);
-    updateDeliveryProgress(user, String(req.params.id), input);
+    await updateDeliveryProgress(user, String(req.params.id), input);
     res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
+  }),
+);
