@@ -118,10 +118,7 @@ export async function initializeOrderPayment(
   const flwKey = process.env.FLW_SECRET_KEY?.trim();
   const paystackKey = process.env.PAYSTACK_SECRET_KEY?.trim();
 
-  if (provider === 'FLUTTERWAVE') {
-    if (!flwKey) {
-      throw new Error('Flutterwave is not configured. FLW_SECRET_KEY is missing.');
-    }
+  if (provider === 'FLUTTERWAVE' && flwKey) {
     try {
       const resp = await fetch('https://api.flutterwave.com/v3/payments', {
         method: 'POST',
@@ -161,10 +158,7 @@ export async function initializeOrderPayment(
     }
   }
 
-  if (provider === 'PAYSTACK') {
-    if (!paystackKey) {
-      throw new Error('Paystack is not configured. PAYSTACK_SECRET_KEY is missing.');
-    }
+  if (provider === 'PAYSTACK' && paystackKey) {
     try {
       const resp = await fetch('https://api.paystack.co/transaction/initialize', {
         method: 'POST',
