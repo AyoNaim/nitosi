@@ -11,6 +11,25 @@ export const OSOGBO_AREAS = [
   'Osunjela',
 ] as const;
 
+const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
+
+export const entityIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Identifier is required')
+  .max(128, 'Identifier is too long')
+  .regex(ENTITY_ID_REGEX, 'Invalid identifier format');
+
+export const optionalEntityIdSchema = z.preprocess(
+  (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+  entityIdSchema.optional(),
+) as unknown as z.ZodOptional<z.ZodString>;
+
+export const nullableEntityIdSchema = z.preprocess(
+  (val) => (val === null || (typeof val === 'string' && val.trim() === '') ? null : val),
+  entityIdSchema.nullable().optional(),
+) as unknown as z.ZodOptional<z.ZodNullable<z.ZodString>>;
+
 export const registerCustomerSchema = z.object({
   fullName: z.string().trim().min(2, 'Enter your full name').max(100),
   email: z.string().trim().email('Enter a valid email address'),
@@ -49,8 +68,8 @@ export const updateProfileSchema = z.object({
 });
 
 export const createEnquirySchema = z.object({
-  businessId: z.string().uuid(),
-  pharmacyProductId: z.string().uuid().nullable().optional(),
+  businessId: entityIdSchema,
+  pharmacyProductId: nullableEntityIdSchema,
   requestedQuery: z.string().trim().min(2, 'Specify the product name or formulation').max(160),
   quantityRequested: z.number().int().min(1).max(20),
   customerNote: z.string().trim().max(320).optional().default(''),
@@ -66,7 +85,7 @@ export const respondEnquirySchema = z.object({
 });
 
 export const createOrderSchema = z.object({
-  businessId: z.string().uuid(),
+  businessId: entityIdSchema,
   orderCategory: z.enum(['PHARMACY', 'RESTAURANT']).optional(),
   fulfilmentMethod: z.enum(['DELIVERY', 'COLLECTION']),
   deliveryArea: z.string().trim().min(2).max(60),
@@ -75,13 +94,13 @@ export const createOrderSchema = z.object({
   prescriptionReference: z.string().trim().max(160).optional().default(''),
   customerPhone: z.string().trim().min(10, 'Enter a valid Nigerian phone number').max(20).optional(),
   idempotencyKey: z.string().trim().min(8).max(100).optional(),
-  intentId: z.string().uuid().optional(),
+  intentId: optionalEntityIdSchema,
   paymentProvider: z.enum(['FLUTTERWAVE', 'PAYSTACK']).default('FLUTTERWAVE'),
   items: z
     .array(
       z.object({
-        menuItemId: z.string().uuid().optional(),
-        pharmacyProductId: z.string().uuid().optional(),
+        menuItemId: optionalEntityIdSchema,
+        pharmacyProductId: optionalEntityIdSchema,
         quantity: z.number().int().min(1).max(25),
       }).refine((item) => Boolean(item.menuItemId || item.pharmacyProductId), {
         message: 'Each order item must reference a menu item or pharmacy product',
@@ -186,7 +205,7 @@ export const submitBusinessVerificationSchema = z.object({
   area: z.string().trim().min(2, 'Select your Osogbo operating area').max(60).default('Oke-Fia'),
   phone: z.string().trim().min(10, 'Enter a valid business phone number').max(20),
   photoIds: z
-    .array(z.string().uuid('Invalid photograph reference'))
+    .array(entityIdSchema)
     .min(1, 'Upload at least one photograph of your physical business premises')
     .max(5, 'Attach up to 5 photographs'),
   pcnLicenseRef: z.string().trim().max(80).optional().default(''),
@@ -212,7 +231,7 @@ export const createPurchaseIntentSchema = z.object({
   returnRoute: z
     .enum(['home', 'search', 'pharmacies', 'restaurants', 'business-detail', 'account'])
     .default('business-detail'),
-  businessId: z.string().uuid(),
+  businessId: entityIdSchema,
   businessSlug: z.string().trim().min(2).max(160),
   fulfilmentMethod: z.enum(['DELIVERY', 'COLLECTION']).default('DELIVERY'),
   deliveryArea: z.string().trim().max(60).optional(),
@@ -224,7 +243,7 @@ export const createPurchaseIntentSchema = z.object({
     .array(
       z.object({
         kind: z.enum(['MENU_ITEM', 'PHARMACY_PRODUCT']),
-        id: z.string().uuid(),
+        id: entityIdSchema,
         name: z.string().trim().min(1).max(160),
         subtitle: z.string().trim().max(160).optional(),
         unitPriceKobo: z.number().int().min(0),
@@ -235,7 +254,7 @@ export const createPurchaseIntentSchema = z.object({
     .optional(),
   enquiry: z
     .object({
-      pharmacyProductId: z.string().uuid().nullable().optional(),
+      pharmacyProductId: nullableEntityIdSchema,
       requestedQuery: z.string().trim().min(2).max(160),
       quantityRequested: z.number().int().min(1).max(20),
       customerNote: z.string().trim().max(320).default(''),

@@ -1058,4 +1058,324 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     const hiddenAfterReject = await reqJson<{ businesses: { id: string }[] }>('/api/businesses');
     expect(hiddenAfterReject.data.businesses.some((b) => b.id === realBusinessId)).toBe(false);
   });
+
+  it('accepts non-RFC UUID and text entity IDs across checkout/payment while rejecting unsafe identifiers', async () => {
+    const db = getDb();
+    const restRes = await reqJson<{ business: { id: string } }>(
+      '/api/businesses/ori-olokun-heritage-kitchen-dada-estate',
+    );
+    const bizId = restRes.data.business.id;
+
+    // Insert prepopulated-style menu items with non-RFC-v4 UUID and readable text slug ID
+    const legacyTextMenuId = 'menu-ori-prepop-001';
+    const zeroedUuidMenuId = '00000000-0000-0000-0000-000000000099';
+    const nowIso = new Date().toISOString();
+
+    await db.execute(
+      `INSERT INTO menu_items (id, business_id, menu_category, name, description, price_kobo, prep_time_minutes, is_available, dietary_note, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 20, TRUE, '', $7)
+       ON CONFLICT (id) DO NOTHING`,
+      [legacyTextMenuId, bizId, 'Prepopulated Specials', 'Special Ofada Tray', 'Legacy text-ID menu item', 420000, nowIso],
+    );
+    await db.execute(
+      `INSERT INTO menu_items (id, business_id, menu_category, name, description, price_kobo, prep_time_minutes, is_available, dietary_note, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 20, TRUE, '', $7)
+       ON CONFLICT (id) DO NOTHING`,
+      [zeroedUuidMenuId, bizId, 'Prepopulated Specials', 'Zero-UUID Pepper Soup', 'Non-v4 UUID item', 355000, nowIso],
+    );
+
+    // Malformed / injection-style menuItemId MUST still return 400 VALIDATION_ERROR
+    const invalidIdOrder = await reqJson<{ error: { code: string } }>('/api/orders', {
+      method: 'POST',
+      token: customerToken,
+      body: {
+        businessId: bizId,
+        fulfilmentMethod: 'COLLECTION',
+        deliveryArea: 'Oke-Fia',
+        deliveryAddress: 'Counter pickup',
+        paymentProvider: 'PAYSTACK',
+        items: [{ menuItemId: "menu-1'; DROP TABLE orders;--", quantity: 1 }],
+      },
+    });
+    expect(invalidIdOrder.status).toBe(400);
+    expect(invalidIdOrder.data.error.code).toBe('VALIDATION_ERROR');
+
+    // Legacy text ID and non-v4 UUID MUST succeed end-to-end
+    const validTextOrder = await reqJson<{
+      order: { id: string; items: { menuItemId: string | null }[] };
+    }>('/api/orders', {
+      method: 'POST',
+      token: customerToken,
+      body: {
+        businessId: bizId,
+        fulfilmentMethod: 'COLLECTION',
+        deliveryArea: 'Oke-Fia',
+        deliveryAddress: 'Pickup desk',
+        paymentProvider: 'PAYSTACK',
+        items: [
+          { menuItemId: legacyTextMenuId, quantity: 1 },
+          { menuItemId: zeroedUuidMenuId, quantity: 1 },
+        ],
+      },
+    });
+    expect(validTextOrder.status).toBe(201);
+    expect(validTextOrder.data.order.items.some((i) => i.menuItemId === legacyTextMenuId)).toBe(true);
+    expect(validTextOrder.data.order.items.some((i) => i.menuItemId === zeroedUuidMenuId)).toBe(true);
+
+    const initRes = await reqJson<{ mode: string; provider: string }>('/api/payments/initialize', {
+      method: 'POST',
+      token: customerToken,
+      body: { orderId: validTextOrder.data.order.id, paymentProvider: 'PAYSTACK' },
+    });
+    expect(initRes.status).toBe(200);
+    expect(initRes.data.provider).toBe('PAYSTACK');
+  });
+
+  it('never falls back to simulated SANDBOX when live gateway keys are set or in production, rotates references on retry, and verifies payments server-side', async () => {
+    const {
+      initializeOrderPayment,
+      verifyOrderPaymentWithGateway,
+    } = await import('../src/server/services/paymentService');
+    const db = getDb();
+
+    const customer = (await db.queryOne<{
+      id: string;
+      email: string;
+      full_name: string;
+      phone: string;
+      role: 'CUSTOMER';
+      default_area: string;
+      saved_address: string;
+      notify_sms: boolean;
+      notify_email: boolean;
+    }>(
+      "SELECT id, email, full_name, phone, role, default_area, saved_address, notify_sms, notify_email FROM users WHERE LOWER(email) = 'ada.customer@nitosi.ng' LIMIT 1",
+    ))!;
+
+    const authCustomer = {
+      id: customer.id,
+      email: customer.email,
+      fullName: customer.full_name,
+      phone: customer.phone,
+      role: 'CUSTOMER' as const,
+      organisationId: null,
+      organisationName: null,
+      businessType: null,
+      defaultArea: customer.default_area,
+      savedAddress: customer.saved_address,
+      notifySms: Boolean(customer.notify_sms),
+      notifyEmail: Boolean(customer.notify_email),
+    };
+
+    const restRes = await reqJson<{ business: { id: string }; menuItems: { id: string }[] }>(
+      '/api/businesses/ori-olokun-heritage-kitchen-dada-estate',
+    );
+    const orderRes = await reqJson<{
+      order: { id: string; totalKobo: number; paymentReference: string };
+    }>('/api/orders', {
+      method: 'POST',
+      token: customerToken,
+      body: {
+        businessId: restRes.data.business.id,
+        fulfilmentMethod: 'DELIVERY',
+        deliveryArea: 'Oke-Fia',
+        deliveryAddress: 'Plot 21 Ring Road',
+        paymentProvider: 'FLUTTERWAVE',
+        items: [{ menuItemId: restRes.data.menuItems[0].id, quantity: 1 }],
+      },
+    });
+    expect(orderRes.status).toBe(201);
+    const orderId = orderRes.data.order.id;
+
+    const prevFlwKey = process.env.FLW_SECRET_KEY;
+    const prevFlwHash = process.env.FLW_WEBHOOK_HASH;
+    const prevPaystackKey = process.env.PAYSTACK_SECRET_KEY;
+    const prevVitest = process.env.VITEST;
+    const prevNodeEnv = process.env.NODE_ENV;
+
+    try {
+      // 1. Live Flutterwave succeeds with exact decimal NGN amount and callback URL
+      process.env.FLW_SECRET_KEY = 'FLWSECK_TEST-live-check';
+      let capturedFlwBody: Record<string, unknown> | null = null;
+      const flwLive = await initializeOrderPayment(authCustomer, orderId, 'FLUTTERWAVE', 'req-1', {
+        requestOrigin: 'https://nitosi.vercel.app',
+        fetchFn: async (_url, init) => {
+          capturedFlwBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              status: 'success',
+              data: { link: 'https://checkout.flutterwave.com/v3/hosted/pay/test-session-1' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      });
+      expect(flwLive.mode).toBe('LIVE');
+      expect(flwLive.checkoutUrl).toBe('https://checkout.flutterwave.com/v3/hosted/pay/test-session-1');
+      expect(capturedFlwBody?.['amount']).toBe(Number((orderRes.data.order.totalKobo / 100).toFixed(2)));
+      expect(String(capturedFlwBody?.['redirect_url'])).toContain('https://nitosi.vercel.app/?payment_provider=FLUTTERWAVE');
+
+      // 2. Live Flutterwave HTTP 400 error MUST throw 502 PAYMENT_GATEWAY_ERROR (NEVER fall back to SANDBOX)
+      await expect(
+        initializeOrderPayment(authCustomer, orderId, 'FLUTTERWAVE', 'req-2', {
+          requestOrigin: 'https://nitosi.vercel.app',
+          fetchFn: async () =>
+            new Response(JSON.stringify({ status: 'error', message: 'Invalid authorization key' }), {
+              status: 401,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        }),
+      ).rejects.toMatchObject({ statusCode: 502, code: 'PAYMENT_GATEWAY_ERROR' });
+
+      // 3. Switching to Paystack rotates reference (no Duplicate Transaction Reference) & uses callback_url
+      process.env.PAYSTACK_SECRET_KEY = 'sk_test_live_check';
+      let capturedPskBody: Record<string, unknown> | null = null;
+      const pskLive1 = await initializeOrderPayment(authCustomer, orderId, 'PAYSTACK', 'req-3', {
+        requestOrigin: 'https://nitosi.vercel.app',
+        fetchFn: async (_url, init) => {
+          capturedPskBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              status: true,
+              data: { authorization_url: 'https://checkout.paystack.com/access_code_1' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      });
+      expect(pskLive1.mode).toBe('LIVE');
+      expect(pskLive1.checkoutUrl).toBe('https://checkout.paystack.com/access_code_1');
+      expect(String(capturedPskBody?.['callback_url'])).toContain('https://nitosi.vercel.app/?payment_provider=PAYSTACK');
+
+      // Second Paystack init while INITIALIZED must rotate reference cleanly
+      const pskLive2 = await initializeOrderPayment(authCustomer, orderId, 'PAYSTACK', 'req-4', {
+        requestOrigin: 'https://nitosi.vercel.app',
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              status: true,
+              data: { authorization_url: 'https://checkout.paystack.com/access_code_2' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      });
+      expect(pskLive2.reference).not.toBe(pskLive1.reference);
+
+      // 4. Outside test env when keys are missing, MUST throw 503 PAYMENT_GATEWAY_NOT_CONFIGURED (never SANDBOX)
+      delete process.env.PAYSTACK_SECRET_KEY;
+      delete process.env.FLW_SECRET_KEY;
+      try {
+        delete process.env.VITEST;
+        process.env.NODE_ENV = 'production';
+        await expect(
+          initializeOrderPayment(authCustomer, orderId, 'PAYSTACK', 'req-5'),
+        ).rejects.toMatchObject({ statusCode: 503, code: 'PAYMENT_GATEWAY_NOT_CONFIGURED' });
+      } finally {
+        if (prevVitest === undefined) delete process.env.VITEST;
+        else process.env.VITEST = prevVitest;
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+      }
+
+      // 5. Server-side Paystack gateway verification marks order PAID idempotently and rejects underpaid amount
+      process.env.PAYSTACK_SECRET_KEY = 'sk_test_live_check';
+      await expect(
+        verifyOrderPaymentWithGateway(
+          authCustomer,
+          { reference: pskLive2.reference, orderId, provider: 'PAYSTACK' },
+          'req-verify-underpaid',
+          {
+            fetchFn: async () =>
+              new Response(
+                JSON.stringify({
+                  status: true,
+                  data: {
+                    id: 991122,
+                    status: 'success',
+                    reference: pskLive2.reference,
+                    amount: orderRes.data.order.totalKobo - 500,
+                    currency: 'NGN',
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+              ),
+          },
+        ),
+      ).rejects.toMatchObject({ statusCode: 409 });
+
+      const verified = await verifyOrderPaymentWithGateway(
+        authCustomer,
+        { reference: pskLive2.reference, orderId, provider: 'PAYSTACK' },
+        'req-verify-ok',
+        {
+          fetchFn: async () =>
+            new Response(
+              JSON.stringify({
+                status: true,
+                data: {
+                  id: 991123,
+                  status: 'success',
+                  reference: pskLive2.reference,
+                  amount: orderRes.data.order.totalKobo,
+                  currency: 'NGN',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        },
+      );
+      expect(verified.paymentStatus).toBe('PAID');
+
+      // 6. Native Paystack webhook with valid HMAC-SHA512 on a separate order is accepted cleanly
+      const order2 = await reqJson<{ order: { id: string; totalKobo: number; paymentReference: string } }>('/api/orders', {
+        method: 'POST',
+        token: customerToken,
+        body: {
+          businessId: restRes.data.business.id,
+          fulfilmentMethod: 'COLLECTION',
+          deliveryArea: 'Oke-Fia',
+          deliveryAddress: 'Pickup counter',
+          paymentProvider: 'PAYSTACK',
+          items: [{ menuItemId: restRes.data.menuItems[0].id, quantity: 1 }],
+        },
+      });
+      const nativePayload = JSON.stringify({
+        event: 'charge.success',
+        data: {
+          id: 88776655,
+          reference: order2.data.order.paymentReference,
+          amount: order2.data.order.totalKobo,
+          currency: 'NGN',
+          status: 'success',
+        },
+      });
+      const paystackHmac = crypto
+        .createHmac('sha512', process.env.PAYSTACK_SECRET_KEY)
+        .update(nativePayload)
+        .digest('hex');
+
+      const nativeHookRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-paystack-signature': paystackHmac,
+        },
+        body: nativePayload,
+      });
+      expect(nativeHookRes.status).toBe(200);
+      const nativeHookJson = (await nativeHookRes.json()) as { paymentStatus: string };
+      expect(nativeHookJson.paymentStatus).toBe('PAID');
+    } finally {
+      if (prevFlwKey === undefined) delete process.env.FLW_SECRET_KEY;
+      else process.env.FLW_SECRET_KEY = prevFlwKey;
+      if (prevFlwHash === undefined) delete process.env.FLW_WEBHOOK_HASH;
+      else process.env.FLW_WEBHOOK_HASH = prevFlwHash;
+      if (prevPaystackKey === undefined) delete process.env.PAYSTACK_SECRET_KEY;
+      else process.env.PAYSTACK_SECRET_KEY = prevPaystackKey;
+      if (prevVitest === undefined) delete process.env.VITEST;
+      else process.env.VITEST = prevVitest;
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+  });
 });

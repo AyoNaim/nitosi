@@ -144,7 +144,11 @@ export async function createOrder(
   const nowIso = new Date().toISOString();
   const orderId = crypto.randomUUID();
   const orderNumber = `ORD-OSG-${crypto.randomInt(1000, 9999)}`;
-  const paymentReference = `${input.paymentProvider === 'FLUTTERWAVE' ? 'FLW' : 'PSK'}-NIT-${crypto.randomInt(100000, 999999)}`;
+  const paymentReference = `${input.paymentProvider === 'FLUTTERWAVE' ? 'FLW' : 'PSK'}-NIT-${Date.now().toString(36).toUpperCase().slice(-4)}${crypto.randomInt(1000, 9999)}`;
+  const businessId = input.businessId.trim();
+  if (!businessId) {
+    throw new ConflictError('Business identifier is required.');
+  }
   const idempotencyKey = input.idempotencyKey?.trim() || null;
   const intentId = input.intentId?.trim() || null;
   const orderChannel = input.orderChannel === 'USSD' ? 'USSD' : 'WEB';
@@ -210,7 +214,7 @@ export async function createOrder(
       type: string;
       verification_status: string;
     }>('SELECT id, name, organisation_id, type, verification_status FROM businesses WHERE id = $1 LIMIT 1', [
-      input.businessId,
+      businessId,
     ]);
 
     if (!biz) throw new NotFoundError('Business not found.');
@@ -248,7 +252,11 @@ export async function createOrder(
       }
 
       for (const reqItem of input.items) {
-        if (!reqItem.pharmacyProductId) {
+        if (!Number.isInteger(reqItem.quantity) || reqItem.quantity < 1 || reqItem.quantity > 25) {
+          throw new ConflictError('Item quantity must be a whole number between 1 and 25.');
+        }
+        const pharmacyProductId = reqItem.pharmacyProductId?.trim() || '';
+        if (!pharmacyProductId) {
           throw new ConflictError('Pharmacy orders must reference valid pharmacy products.');
         }
         const p = await tx.queryOne<{
@@ -268,11 +276,11 @@ export async function createOrder(
                   regulatory_classification, listing_status
            FROM pharmacy_products
            WHERE id = $1 AND business_id = $2 LIMIT 1`,
-          [reqItem.pharmacyProductId, biz.id],
+          [pharmacyProductId, biz.id],
         );
 
         if (!p) {
-          throw new NotFoundError(`Pharmacy product ${reqItem.pharmacyProductId} does not belong to ${biz.name}.`);
+          throw new NotFoundError(`Pharmacy product ${pharmacyProductId} does not belong to ${biz.name}.`);
         }
         if (p.regulatory_classification === 'PROHIBITED_CONTROLLED') {
           throw new ForbiddenError(
@@ -335,7 +343,11 @@ export async function createOrder(
       }
     } else {
       for (const reqItem of input.items) {
-        if (!reqItem.menuItemId) {
+        if (!Number.isInteger(reqItem.quantity) || reqItem.quantity < 1 || reqItem.quantity > 25) {
+          throw new ConflictError('Item quantity must be a whole number between 1 and 25.');
+        }
+        const menuItemId = reqItem.menuItemId?.trim() || '';
+        if (!menuItemId) {
           throw new ConflictError('Menu orders must reference valid menu items.');
         }
         const m = await tx.queryOne<{
@@ -344,10 +356,10 @@ export async function createOrder(
           price_kobo: number;
           is_available: boolean | number;
         }>('SELECT id, name, price_kobo, is_available FROM menu_items WHERE id = $1 AND business_id = $2 LIMIT 1', [
-          reqItem.menuItemId,
+          menuItemId,
           biz.id,
         ]);
-        if (!m) throw new NotFoundError(`Menu item ${reqItem.menuItemId} does not belong to ${biz.name}.`);
+        if (!m) throw new NotFoundError(`Menu item ${menuItemId} does not belong to ${biz.name}.`);
         if (!toBool(m.is_available)) throw new ConflictError(`${m.name} is currently marked unavailable.`);
 
         const unitPrice = toInt(m.price_kobo);

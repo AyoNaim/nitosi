@@ -48,6 +48,27 @@ function makeIdempotencyKey(): string {
   return `idemp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function isSafeHttpsCheckoutUrl(rawUrl: string | null | undefined): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    return new URL(rawUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function tryTopLevelGatewayRedirect(checkoutUrl: string): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.self === window.top) {
+      window.location.assign(checkoutUrl);
+      return true;
+    }
+  } catch {
+    // Embedded cross-origin frame; keep explicit button link visible
+  }
+  return false;
+}
+
 export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps) {
   const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
@@ -260,7 +281,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
       const orderRes = await apiFetch<{ order: OrderRecord }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
-          businessId: activeBusinessId,
+          businessId: activeBusinessId.trim(),
           fulfilmentMethod,
           deliveryArea,
           deliveryAddress:
@@ -271,12 +292,12 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
           prescriptionReference: needsPrescriptionRef ? prescriptionReference.trim() : undefined,
           customerPhone: customerPhone.trim(),
           idempotencyKey,
-          intentId: activeIntentId || undefined,
+          intentId: activeIntentId?.trim() || undefined,
           paymentProvider,
           items: activeItems.map((i) =>
             i.item.kind === 'PHARMACY_PRODUCT'
-              ? { pharmacyProductId: i.item.id, quantity: i.quantity }
-              : { menuItemId: i.item.id, quantity: i.quantity },
+              ? { pharmacyProductId: i.item.id.trim(), quantity: i.quantity }
+              : { menuItemId: i.item.id.trim(), quantity: i.quantity },
           ),
         }),
       });
@@ -302,6 +323,16 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
         ...initRes,
         failedMessage: null,
       });
+
+      if (initRes.mode === 'LIVE' && isSafeHttpsCheckoutUrl(initRes.checkoutUrl)) {
+        const redirected = tryTopLevelGatewayRedirect(initRes.checkoutUrl);
+        pushToast({
+          title: `Opening ${initRes.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} checkout...`,
+          detail: redirected
+            ? 'Redirecting you to complete secure payment.'
+            : 'Click Continue to Checkout below to complete secure payment.',
+        });
+      }
     } catch (err) {
       pushToast({
         title: 'Checkout could not be started',
@@ -337,6 +368,9 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
         ...initRes,
         failedMessage: null,
       });
+      if (initRes.mode === 'LIVE' && isSafeHttpsCheckoutUrl(initRes.checkoutUrl)) {
+        tryTopLevelGatewayRedirect(initRes.checkoutUrl);
+      }
       pushToast({
         title: `New ${nextProvider} payment attempt ready`,
         detail: `Reference: ${initRes.reference}`,
@@ -345,6 +379,69 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
       pushToast({
         title: 'Unable to re-initialize payment',
         detail: err instanceof ApiClientError ? err.message : 'Please try again.',
+        tone: 'error',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerifyLivePayment = async () => {
+    if (!pendingPayment) return;
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{
+        idempotentDuplicate: boolean;
+        orderStatus: string;
+        paymentStatus: string;
+        message?: string;
+      }>('/api/payments/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          reference: pendingPayment.reference,
+          orderId: pendingPayment.order.id,
+          provider: pendingPayment.provider,
+        }),
+      });
+
+      if (res.paymentStatus === 'PAID') {
+        const finalizedOrder: OrderRecord = {
+          ...pendingPayment.order,
+          paymentStatus: 'PAID',
+          status: res.orderStatus as OrderRecord['status'],
+        };
+        clearActiveCheckout();
+        clearPendingIntent();
+        setPrescriptionReference('');
+        setPendingPayment(null);
+        setConfirmedOrder(finalizedOrder);
+        pushToast({
+          title: `Lovely! Payment confirmed for ${finalizedOrder.orderNumber}`,
+          detail:
+            finalizedOrder.orderCategory === 'PHARMACY'
+              ? 'Sent directly to the pharmacy dispensing desk.'
+              : 'The kitchen has received your order.',
+          tone: 'success',
+        });
+      } else if (res.paymentStatus === 'FAILED') {
+        setPendingPayment({
+          ...pendingPayment,
+          failedMessage:
+            res.message ||
+            'Your payment attempt was declined. Your order and items are preserved — tap Retry Payment or try another method below.',
+        });
+      } else {
+        pushToast({
+          title: 'Payment not completed yet',
+          detail:
+            res.message ||
+            `Finish paying on ${pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} and verify again.`,
+        });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Could not verify payment status',
+        detail: err instanceof ApiClientError ? err.message : 'Please retry.',
         tone: 'error',
       });
     } finally {
@@ -557,18 +654,35 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
               </div>
 
               {!pendingPayment.failedMessage && (
-                pendingPayment.mode === 'LIVE' && pendingPayment.checkoutUrl ? (
-                  <a
-                    href={pendingPayment.checkoutUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="block w-full bg-[#22221F] py-3.5 text-center text-sm font-medium text-[#EDE9DF] hover:bg-[#B86B49]"
-                  >
-                    Continue to {pendingPayment.provider} Checkout
-                  </a>
-                ) : (
+                pendingPayment.mode === 'LIVE' && isSafeHttpsCheckoutUrl(pendingPayment.checkoutUrl) ? (
+                  <div className="space-y-2.5 border border-[#22221F]/15 bg-[#F5F2EA] p-4 text-xs text-[#45443F]">
+                    <p className="font-semibold text-[#22221F]">
+                      Hosted {pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} Checkout
+                    </p>
+                    <p className="leading-relaxed">
+                      Complete payment securely with {pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'}.
+                      If the checkout page did not open automatically, tap the button below.
+                    </p>
+                    <a
+                      href={pendingPayment.checkoutUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block w-full min-h-[44px] bg-[#22221F] py-3 text-center text-sm font-medium text-[#EDE9DF] hover:bg-[#B86B49]"
+                    >
+                      Continue to {pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} Checkout
+                    </a>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => void handleVerifyLivePayment()}
+                      className="w-full min-h-[44px] border border-[#22221F]/30 bg-[#EDE9DF] py-2.5 text-xs font-medium text-[#22221F] hover:border-[#22221F] disabled:opacity-50 cursor-pointer"
+                    >
+                      {submitting ? 'Verifying with gateway...' : 'I Have Paid — Verify Payment Status'}
+                    </button>
+                  </div>
+                ) : pendingPayment.mode === 'SANDBOX' && pendingPayment.sandboxVerificationToken ? (
                   <div className="space-y-3 border border-[#22221F]/15 bg-[#F5F2EA] p-4 text-xs text-[#45443F]">
-                    <p className="font-semibold text-[#22221F]">Verified Payment Confirmation</p>
+                    <p className="font-semibold text-[#22221F]">Sandbox Payment Confirmation</p>
                     <p className="leading-relaxed">
                       Confirm payment via the signed server webhook to route order{' '}
                       <span className="font-mono font-medium text-[#22221F]">
@@ -594,6 +708,36 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
                     >
                       Simulate Declined Payment
                     </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3 border border-[#7A2E2E]/35 bg-[#7A2E2E]/8 p-4 text-xs text-[#7A2E2E]">
+                    <p className="font-semibold">Payment link unavailable</p>
+                    <p>
+                      The payment gateway did not return a secure checkout URL. Retry with{' '}
+                      {pendingPayment.provider} or switch payment method below.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => handleRetryPayment(pendingPayment.provider)}
+                        className="bg-[#22221F] px-3.5 py-2 text-xs font-medium text-[#EDE9DF] cursor-pointer"
+                      >
+                        Retry {pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() =>
+                          handleRetryPayment(
+                            pendingPayment.provider === 'FLUTTERWAVE' ? 'PAYSTACK' : 'FLUTTERWAVE',
+                          )
+                        }
+                        className="border border-[#22221F]/30 bg-[#F5F2EA] px-3.5 py-2 text-xs font-medium text-[#22221F] cursor-pointer"
+                      >
+                        Switch to {pendingPayment.provider === 'FLUTTERWAVE' ? 'Paystack' : 'Flutterwave'}
+                      </button>
+                    </div>
                   </div>
                 )
               )}

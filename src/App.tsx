@@ -194,6 +194,7 @@ function AppShell() {
   const setHydrated = useAuthStore((s) => s.setHydrated);
   const cartOpen = useCartStore((s) => s.isOpen);
   const restoreIntentCheckout = useCartStore((s) => s.restoreIntentCheckout);
+  const clearActiveCheckout = useCartStore((s) => s.clearActiveCheckout);
   const clearPendingIntent = useIntentStore((s) => s.clearPendingIntent);
   const setEnquiryDraft = useIntentStore((s) => s.setEnquiryDraft);
   const pushToast = useToastStore((s) => s.pushToast);
@@ -365,7 +366,7 @@ function AppShell() {
     [clearPendingIntent, navigate, pushToast, restoreIntentCheckout, setEnquiryDraft],
   );
 
-  // Hydrate persistent HttpOnly cookie session + handle Google OAuth return callbacks on boot
+  // Hydrate persistent HttpOnly cookie session + handle Google OAuth and payment gateway return callbacks on boot
   useEffect(() => {
     let active = true;
     const params = new URLSearchParams(window.location.search);
@@ -376,12 +377,31 @@ function AppShell() {
     const googleError = params.get('google_auth_error');
     const paramIntentId = params.get('intent');
 
+    const paymentRef =
+      params.get('payment_ref') || params.get('tx_ref') || params.get('reference') || params.get('trxref');
+    const paymentOrderId = params.get('order_id');
+    const paymentProviderRaw = params.get('payment_provider');
+    const paymentProvider =
+      paymentProviderRaw === 'FLUTTERWAVE' || paymentProviderRaw === 'PAYSTACK'
+        ? paymentProviderRaw
+        : undefined;
+    const paymentTxId = params.get('transaction_id');
+    const paymentGatewayStatus = params.get('status');
+
     const cleanQueryParams = () => {
       if (
         params.has('google_auth_code') ||
         params.has('google_auth_cancelled') ||
         params.has('google_auth_error') ||
-        params.has('intent')
+        params.has('intent') ||
+        params.has('payment_ref') ||
+        params.has('payment_provider') ||
+        params.has('order_id') ||
+        params.has('tx_ref') ||
+        params.has('transaction_id') ||
+        params.has('status') ||
+        params.has('trxref') ||
+        params.has('reference')
       ) {
         const cleaned = new URLSearchParams();
         if (biz) cleaned.set('business', biz);
@@ -391,7 +411,7 @@ function AppShell() {
       }
     };
 
-    const bootSessionAndOAuth = async () => {
+    const bootSessionAndCallbacks = async () => {
       if (googleCancelled) {
         cleanQueryParams();
         await initializeAuthSessionOnce();
@@ -459,15 +479,71 @@ function AppShell() {
         return;
       }
 
-      await initializeAuthSessionOnce();
+      if (paymentRef) {
+        cleanQueryParams();
+      }
+
+      const restoredUser = await initializeAuthSessionOnce();
+      if (!active) return;
+
+      if (paymentRef && restoredUser) {
+        try {
+          const verifyRes = await apiFetch<{
+            orderNumber: string;
+            paymentStatus: string;
+            message?: string;
+          }>('/api/payments/verify', {
+            method: 'POST',
+            body: JSON.stringify({
+              reference: paymentRef,
+              orderId: paymentOrderId || undefined,
+              provider: paymentProvider,
+              transactionId: paymentTxId || undefined,
+              gatewayStatus: paymentGatewayStatus || undefined,
+            }),
+          });
+
+          if (!active) return;
+          queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+
+          if (verifyRes.paymentStatus === 'PAID') {
+            clearActiveCheckout();
+            clearPendingIntent();
+            pushToast({
+              title: `Lovely! Payment confirmed for ${verifyRes.orderNumber}`,
+              detail: 'Your order is live in My Orders.',
+              tone: 'success',
+            });
+          } else {
+            pushToast({
+              title:
+                verifyRes.paymentStatus === 'FAILED'
+                  ? `Payment declined for ${verifyRes.orderNumber}`
+                  : `Payment pending for ${verifyRes.orderNumber}`,
+              detail:
+                verifyRes.message || 'Your order is saved in My Orders so you can retry payment anytime.',
+              tone: verifyRes.paymentStatus === 'FAILED' ? 'error' : undefined,
+            });
+          }
+          navigate('account', { replace: true });
+        } catch (err) {
+          pushToast({
+            title: 'Could not verify returned payment',
+            detail: err instanceof ApiClientError ? err.message : 'Check My Orders for the latest status.',
+            tone: 'error',
+          });
+          navigate('account', { replace: true });
+        }
+      }
+
       if (active) setHydrated(true);
     };
 
-    void bootSessionAndOAuth();
+    void bootSessionAndCallbacks();
     return () => {
       active = false;
     };
-  }, [navigate, pushToast, resumePendingIntent, setHydrated]);
+  }, [clearActiveCheckout, clearPendingIntent, navigate, pushToast, resumePendingIntent, setHydrated]);
 
   const openAuth = (tab: 'login' | 'register' | 'merchant' = 'login') => {
     setAuthModalTab(tab);

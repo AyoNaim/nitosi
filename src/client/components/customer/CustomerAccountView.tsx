@@ -21,6 +21,15 @@ import { useToastStore } from '../../stores/toastStore';
 import { GoogleSignInButton } from '../auth/GoogleSignInButton';
 import { OrderTrackingStepper, isOrderTerminalForPolling } from './OrderTrackingStepper';
 
+function isSafeHttpsCheckoutUrl(rawUrl: string | null | undefined): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    return new URL(rawUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 interface CustomerAccountViewProps {
   onOpenAuth: (tab?: 'login' | 'register' | 'merchant') => void;
   onSelectBusiness: (slug: string) => void;
@@ -200,9 +209,55 @@ export function CustomerAccountView({
         orderNumber: ord.orderNumber,
         ...initRes,
       });
+      if (initRes.mode === 'LIVE' && isSafeHttpsCheckoutUrl(initRes.checkoutUrl)) {
+        try {
+          if (typeof window !== 'undefined' && window.self === window.top) {
+            window.location.assign(initRes.checkoutUrl);
+          }
+        } catch {
+          // Cross-origin frame keeps explicit link below
+        }
+      }
     } catch (err) {
       pushToast({
         title: 'Unable to restart payment',
+        detail: err instanceof ApiClientError ? err.message : 'Please try again.',
+        tone: 'error',
+      });
+    } finally {
+      setRetryingOrderId(null);
+    }
+  };
+
+  const handleVerifyLiveRetryPayment = async () => {
+    if (!retrySession) return;
+    setRetryingOrderId(retrySession.orderId);
+    try {
+      const res = await apiFetch<{ paymentStatus: string; message?: string }>('/api/payments/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          reference: retrySession.reference,
+          orderId: retrySession.orderId,
+          provider: retrySession.provider,
+        }),
+      });
+      await queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+      if (res.paymentStatus === 'PAID') {
+        pushToast({
+          title: `Payment confirmed for ${retrySession.orderNumber}`,
+          tone: 'success',
+        });
+        setRetrySession(null);
+      } else {
+        pushToast({
+          title: res.paymentStatus === 'FAILED' ? 'Payment attempt failed' : 'Payment not completed yet',
+          detail: res.message || 'Complete payment at the gateway checkout and try verifying again.',
+          tone: res.paymentStatus === 'FAILED' ? 'error' : undefined,
+        });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Unable to verify payment',
         detail: err instanceof ApiClientError ? err.message : 'Please try again.',
         tone: 'error',
       });
@@ -460,82 +515,106 @@ export function CustomerAccountView({
                       <p className="text-xs text-[#45443F] leading-relaxed">{heroStatus.subtitle}</p>
                     </div>
 
-                    {/* Recoverable Payment Retry Banner for Failed Payments */}
-                    {(ord.status === 'PAYMENT_FAILED' || ord.paymentStatus === 'FAILED') && (
-                      <div className="border border-[#7A2E2E]/35 bg-[#7A2E2E]/8 p-4 space-y-3 text-xs text-[#7A2E2E]">
-                        <div className="flex items-start gap-2 font-semibold">
-                          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                          <span>
-                            Payment did not go through for this order. Your items and details are saved — retry payment below.
-                          </span>
-                        </div>
-                        {retrySession?.orderId === ord.id ? (
-                          <div className="border border-[#22221F]/15 bg-[#F5F2EA] p-3.5 space-y-2.5 text-[#22221F]">
-                            <div className="flex justify-between">
-                              <span>Gateway · Ref</span>
-                              <span className="font-mono font-semibold">
-                                {retrySession.provider} · {retrySession.reference}
-                              </span>
-                            </div>
-                            {retrySession.mode === 'LIVE' && retrySession.checkoutUrl ? (
-                              <a
-                                href={retrySession.checkoutUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex min-h-[44px] items-center justify-center bg-[#22221F] px-4 py-2.5 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49]"
-                              >
-                                Continue to {retrySession.provider} Checkout
-                              </a>
-                            ) : (
-                              <div className="flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  disabled={retryingOrderId === ord.id}
-                                  onClick={() => handleConfirmRetryWebhook('successful')}
-                                  className="min-h-[44px] bg-[#22221F] px-4 py-2 text-xs font-medium text-[#EDE9DF] hover:bg-[#2C4A2B] cursor-pointer"
-                                >
-                                  Pay &amp; Confirm {formatNairaFromKobo(retrySession.amountKobo)}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setRetrySession(null)}
-                                  className="min-h-[44px] border border-[#22221F]/25 px-3 py-2 text-xs text-[#45443F] cursor-pointer"
-                                >
-                                  Cancel
-                                </button>
+                    {/* Recoverable Payment Action Banner for Unpaid / Failed Payments */}
+                    {(ord.status === 'PAYMENT_FAILED' ||
+                      ord.paymentStatus === 'FAILED' ||
+                      ord.paymentStatus === 'PENDING' ||
+                      ord.paymentStatus === 'INITIALIZED') &&
+                      ord.status !== 'CANCELLED' &&
+                      ord.status !== 'REJECTED' && (
+                        <div className="border border-[#7A2E2E]/35 bg-[#7A2E2E]/8 p-4 space-y-3 text-xs text-[#7A2E2E]">
+                          <div className="flex items-start gap-2 font-semibold">
+                            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                            <span>
+                              {ord.status === 'PAYMENT_FAILED' || ord.paymentStatus === 'FAILED'
+                                ? 'Payment did not go through for this order. Your items and details are saved — retry payment below.'
+                                : 'Awaiting payment confirmation. Complete checkout or switch payment provider below.'}
+                            </span>
+                          </div>
+                          {retrySession?.orderId === ord.id ? (
+                            <div className="border border-[#22221F]/15 bg-[#F5F2EA] p-3.5 space-y-2.5 text-[#22221F]">
+                              <div className="flex justify-between">
+                                <span>Gateway · Ref</span>
+                                <span className="font-mono font-semibold">
+                                  {retrySession.provider} · {retrySession.reference}
+                                </span>
                               </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              disabled={retryingOrderId === ord.id}
-                              onClick={() => handleStartRetryPayment(ord, ord.paymentProvider)}
-                              className="inline-flex min-h-[44px] items-center gap-1.5 bg-[#22221F] px-4 py-2 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] cursor-pointer"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>
-                                Retry Payment ({ord.paymentProvider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'})
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={retryingOrderId === ord.id}
-                              onClick={() =>
-                                handleStartRetryPayment(
-                                  ord,
-                                  ord.paymentProvider === 'FLUTTERWAVE' ? 'PAYSTACK' : 'FLUTTERWAVE',
-                                )
-                              }
-                              className="min-h-[44px] border border-[#22221F]/25 bg-[#F5F2EA] px-4 py-2 text-xs font-medium text-[#22221F] cursor-pointer"
-                            >
-                              Try {ord.paymentProvider === 'FLUTTERWAVE' ? 'Paystack' : 'Flutterwave'} Instead
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                              {retrySession.mode === 'LIVE' && isSafeHttpsCheckoutUrl(retrySession.checkoutUrl) ? (
+                                <div className="flex flex-wrap gap-2">
+                                  <a
+                                    href={retrySession.checkoutUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex min-h-[44px] items-center justify-center bg-[#22221F] px-4 py-2.5 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49]"
+                                  >
+                                    Continue to {retrySession.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} Checkout
+                                  </a>
+                                  <button
+                                    type="button"
+                                    disabled={retryingOrderId === ord.id}
+                                    onClick={() => void handleVerifyLiveRetryPayment()}
+                                    className="min-h-[44px] border border-[#22221F]/30 px-4 py-2 text-xs font-medium text-[#22221F] cursor-pointer"
+                                  >
+                                    {retryingOrderId === ord.id ? 'Verifying...' : 'Verify Payment Status'}
+                                  </button>
+                                </div>
+                              ) : retrySession.mode === 'SANDBOX' && retrySession.sandboxVerificationToken ? (
+                                <div className="flex flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={retryingOrderId === ord.id}
+                                    onClick={() => handleConfirmRetryWebhook('successful')}
+                                    className="min-h-[44px] bg-[#22221F] px-4 py-2 text-xs font-medium text-[#EDE9DF] hover:bg-[#2C4A2B] cursor-pointer"
+                                  >
+                                    Pay &amp; Confirm {formatNairaFromKobo(retrySession.amountKobo)}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setRetrySession(null)}
+                                    className="min-h-[44px] border border-[#22221F]/25 px-3 py-2 text-xs text-[#45443F] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <p className="text-xs text-[#7A2E2E]">
+                                  Payment link could not be generated. Try restarting payment.
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={retryingOrderId === ord.id}
+                                onClick={() => handleStartRetryPayment(ord, ord.paymentProvider)}
+                                className="inline-flex min-h-[44px] items-center gap-1.5 bg-[#22221F] px-4 py-2 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] cursor-pointer"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>
+                                  {ord.status === 'PAYMENT_FAILED' || ord.paymentStatus === 'FAILED'
+                                    ? 'Retry Payment'
+                                    : 'Complete Payment'}{' '}
+                                  ({ord.paymentProvider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'})
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={retryingOrderId === ord.id}
+                                onClick={() =>
+                                  handleStartRetryPayment(
+                                    ord,
+                                    ord.paymentProvider === 'FLUTTERWAVE' ? 'PAYSTACK' : 'FLUTTERWAVE',
+                                  )
+                                }
+                                className="min-h-[44px] border border-[#22221F]/25 bg-[#F5F2EA] px-4 py-2 text-xs font-medium text-[#22221F] cursor-pointer"
+                              >
+                                Try {ord.paymentProvider === 'FLUTTERWAVE' ? 'Paystack' : 'Flutterwave'} Instead
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                     {/* Dynamic Real-Time Order Status Tracking Stepper */}
                     <OrderTrackingStepper order={ord} />
