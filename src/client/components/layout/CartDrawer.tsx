@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   X,
   Plus,
@@ -12,7 +13,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiFetch, ApiClientError } from '../../lib/api';
-import { formatNairaFromKobo } from '../../lib/format';
+import { formatNairaFromKobo, isSafeHttpsCheckoutUrl } from '../../lib/format';
 import { calculateOrderTotalsKobo } from '../../../shared/stateMachines';
 import { OSOGBO_AREAS } from '../../../shared/validation';
 import type {
@@ -48,15 +49,6 @@ function makeIdempotencyKey(): string {
   return `idemp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function isSafeHttpsCheckoutUrl(rawUrl: string | null | undefined): rawUrl is string {
-  if (!rawUrl || typeof rawUrl !== 'string') return false;
-  try {
-    return new URL(rawUrl).protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
 function tryTopLevelGatewayRedirect(checkoutUrl: string): boolean {
   try {
     if (typeof window !== 'undefined' && window.self === window.top) {
@@ -70,6 +62,7 @@ function tryTopLevelGatewayRedirect(checkoutUrl: string): boolean {
 }
 
 export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps) {
+  const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
   const {
@@ -306,31 +299,57 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
         setUser({ ...user, phone: customerPhone.trim() });
       }
 
-      const initRes = await apiFetch<{
-        provider: 'FLUTTERWAVE' | 'PAYSTACK';
-        reference: string;
-        amountKobo: number;
-        mode: 'LIVE' | 'SANDBOX';
-        checkoutUrl: string | null;
-        sandboxVerificationToken?: string;
-      }>('/api/payments/initialize', {
-        method: 'POST',
-        body: JSON.stringify({ orderId: orderRes.order.id, paymentProvider }),
-      });
+      void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
 
-      setPendingPayment({
-        order: orderRes.order,
-        ...initRes,
-        failedMessage: null,
-      });
+      try {
+        const initRes = await apiFetch<{
+          provider: 'FLUTTERWAVE' | 'PAYSTACK';
+          reference: string;
+          amountKobo: number;
+          mode: 'LIVE' | 'SANDBOX';
+          checkoutUrl: string | null;
+          sandboxVerificationToken?: string;
+        }>('/api/payments/initialize', {
+          method: 'POST',
+          body: JSON.stringify({ orderId: orderRes.order.id, paymentProvider }),
+        });
 
-      if (initRes.mode === 'LIVE' && isSafeHttpsCheckoutUrl(initRes.checkoutUrl)) {
-        const redirected = tryTopLevelGatewayRedirect(initRes.checkoutUrl);
+        void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+        setPendingPayment({
+          order: orderRes.order,
+          ...initRes,
+          failedMessage: null,
+        });
+
+        if (initRes.mode === 'LIVE' && isSafeHttpsCheckoutUrl(initRes.checkoutUrl)) {
+          const redirected = tryTopLevelGatewayRedirect(initRes.checkoutUrl);
+          pushToast({
+            title: `Opening ${initRes.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} checkout...`,
+            detail: redirected
+              ? 'Redirecting you to complete secure payment.'
+              : 'Click Continue to Checkout below to complete secure payment.',
+          });
+        }
+      } catch (initErr) {
+        void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+        const initErrMessage =
+          initErr instanceof ApiClientError
+            ? initErr.message
+            : 'Unable to reach the payment gateway right now.';
+
+        setPendingPayment({
+          order: orderRes.order,
+          provider: paymentProvider,
+          reference: orderRes.order.paymentReference,
+          amountKobo: orderRes.order.totalKobo,
+          mode: 'LIVE',
+          checkoutUrl: null,
+          failedMessage: `${initErrMessage} Your order ${orderRes.order.orderNumber} is saved safely without marking it initialized — retry below or switch payment method.`,
+        });
         pushToast({
-          title: `Opening ${initRes.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} checkout...`,
-          detail: redirected
-            ? 'Redirecting you to complete secure payment.'
-            : 'Click Continue to Checkout below to complete secure payment.',
+          title: 'Payment initialization failed',
+          detail: initErrMessage,
+          tone: 'error',
         });
       }
     } catch (err) {
@@ -362,6 +381,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
           paymentProvider: nextProvider,
         }),
       });
+      void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
       setPaymentProvider(nextProvider);
       setPendingPayment({
         ...pendingPayment,
@@ -376,9 +396,17 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
         detail: `Reference: ${initRes.reference}`,
       });
     } catch (err) {
+      void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+      const errMessage = err instanceof ApiClientError ? err.message : 'Please try again.';
+      setPendingPayment({
+        ...pendingPayment,
+        provider: nextProvider,
+        checkoutUrl: null,
+        failedMessage: errMessage,
+      });
       pushToast({
         title: 'Unable to re-initialize payment',
-        detail: err instanceof ApiClientError ? err.message : 'Please try again.',
+        detail: errMessage,
         tone: 'error',
       });
     } finally {
@@ -403,6 +431,9 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
           provider: pendingPayment.provider,
         }),
       });
+
+      void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+      void queryClient.invalidateQueries({ queryKey: ['my-notifications'] });
 
       if (res.paymentStatus === 'PAID') {
         const finalizedOrder: OrderRecord = {
@@ -454,7 +485,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
     setSubmitting(true);
     try {
       const res = await apiFetch<{ idempotentDuplicate: boolean; orderStatus: string; paymentStatus: string }>(
-        '/api/payments/webhook',
+        '/api/payments/sandbox/complete',
         {
           method: 'POST',
           headers: pendingPayment.sandboxVerificationToken
@@ -470,6 +501,9 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted }: CartDrawerProps)
           }),
         },
       );
+
+      void queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+      void queryClient.invalidateQueries({ queryKey: ['my-notifications'] });
 
       if (res.paymentStatus === 'PAID') {
         const finalizedOrder: OrderRecord = {

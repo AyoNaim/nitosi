@@ -81,6 +81,117 @@ export function sanitizePostgresUrlInput(rawUrl: string | undefined): string {
   return value;
 }
 
+export function sanitizeGatewaySecret(rawSecret: string | undefined): string {
+  let value = sanitizeEnvScalar(rawSecret);
+  const envAssignMatch = value.match(/^[A-Z][A-Z0-9_]{2,}\s*=\s*(.+)$/);
+  if (envAssignMatch) {
+    value = sanitizeEnvScalar(envAssignMatch[1]);
+  }
+  return value;
+}
+
+export type GatewayCredentialIssue =
+  | 'OK'
+  | 'MISSING'
+  | 'PLACEHOLDER'
+  | 'CONTAINS_WHITESPACE'
+  | 'PUBLIC_KEY_USED';
+
+export interface GatewayCredentialInspection {
+  provider: 'FLUTTERWAVE' | 'PAYSTACK';
+  configured: boolean;
+  validFormat: boolean;
+  issue: GatewayCredentialIssue;
+  prefixClassification: string;
+  key: string | null;
+}
+
+function classifyKeyPrefix(provider: 'FLUTTERWAVE' | 'PAYSTACK', value: string): string {
+  if (!value) return 'none';
+  if (provider === 'PAYSTACK') {
+    if (/^sk_live_/i.test(value)) return 'sk_live_***';
+    if (/^sk_test_/i.test(value)) return 'sk_test_***';
+    if (/^pk_live_/i.test(value)) return 'pk_live_***';
+    if (/^pk_test_/i.test(value)) return 'pk_test_***';
+    return `unrecognized(len=${value.length})`;
+  }
+  if (/^FLWSECK_TEST/i.test(value)) return 'FLWSECK_TEST***';
+  if (/^FLWSECK-/i.test(value)) return 'FLWSECK-***';
+  if (/^FLWPUBK/i.test(value)) return 'FLWPUBK***';
+  return `unrecognized(len=${value.length})`;
+}
+
+export function inspectGatewayCredential(
+  provider: 'FLUTTERWAVE' | 'PAYSTACK',
+  rawOverride?: string,
+): GatewayCredentialInspection {
+  const raw =
+    rawOverride !== undefined
+      ? rawOverride
+      : provider === 'PAYSTACK'
+        ? process.env.PAYSTACK_SECRET_KEY
+        : process.env.FLW_SECRET_KEY;
+
+  const clean = sanitizeGatewaySecret(raw);
+  if (!clean) {
+    return {
+      provider,
+      configured: false,
+      validFormat: false,
+      issue: 'MISSING',
+      prefixClassification: 'none',
+      key: null,
+    };
+  }
+
+  const prefixClassification = classifyKeyPrefix(provider, clean);
+
+  if (isPlaceholder(clean)) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: 'PLACEHOLDER',
+      prefixClassification,
+      key: null,
+    };
+  }
+
+  if (/\s/.test(clean)) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: 'CONTAINS_WHITESPACE',
+      prefixClassification,
+      key: null,
+    };
+  }
+
+  if (
+    (provider === 'PAYSTACK' && /^pk_(live|test)_/i.test(clean)) ||
+    (provider === 'FLUTTERWAVE' && /^FLWPUBK/i.test(clean))
+  ) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: 'PUBLIC_KEY_USED',
+      prefixClassification,
+      key: null,
+    };
+  }
+
+  return {
+    provider,
+    configured: true,
+    validFormat: true,
+    issue: 'OK',
+    prefixClassification,
+    key: clean,
+  };
+}
+
 export function validateSessionSecretValue(secret: string | undefined, strict: boolean): string | null {
   const trimmed = sanitizeEnvScalar(secret);
   if (!trimmed) {

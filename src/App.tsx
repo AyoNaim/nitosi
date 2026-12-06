@@ -505,6 +505,7 @@ function AppShell() {
 
           if (!active) return;
           queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+          queryClient.invalidateQueries({ queryKey: ['my-notifications'] });
 
           if (verifyRes.paymentStatus === 'PAID') {
             clearActiveCheckout();

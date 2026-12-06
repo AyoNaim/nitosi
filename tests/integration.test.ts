@@ -7,7 +7,7 @@ import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import { createApiApp } from '../src/server/app';
 import { expireOverdueEnquiries } from '../src/server/services/jobScheduler';
-import { getWebhookSecret } from '../src/server/services/paymentService';
+import { getSandboxWebhookSecret } from '../src/server/services/paymentService';
 
 let server: http.Server;
 let baseUrl: string;
@@ -252,13 +252,13 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     )!.stock_quantity;
     expect(afterStock).toBe(initialStock - 1);
 
-    // Pay via signed webhook
+    // Pay via signed sandbox endpoint
     const sig = crypto
-      .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
+      .createHmac('sha256', getSandboxWebhookSecret())
       .update(`${rxOrderRes.data.order.paymentReference}:${rxOrderRes.data.order.totalKobo}`)
       .digest('hex');
 
-    const paid = await reqJson<{ orderStatus: string }>('/api/payments/webhook', {
+    const paid = await reqJson<{ orderStatus: string }>('/api/payments/sandbox/complete', {
       method: 'POST',
       headers: { 'x-nitosi-sandbox-sig': sig },
       body: {
@@ -366,8 +366,8 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     });
     expect(initRes.status).toBe(200);
 
-    // Forged webhook signature MUST fail
-    const forged = await reqJson('/api/payments/webhook', {
+    // Forged sandbox signature MUST fail
+    const forged = await reqJson('/api/payments/sandbox/complete', {
       method: 'POST',
       headers: { 'x-nitosi-sandbox-sig': 'forged-signature' },
       body: {
@@ -381,14 +381,14 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     });
     expect(forged.status).toBe(401);
 
-    // Legitimate server-signed webhook succeeds
+    // Legitimate server-signed sandbox confirmation succeeds
     const validSig = crypto
-      .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
+      .createHmac('sha256', getSandboxWebhookSecret())
       .update(`${orderRes.data.order.paymentReference}:${orderRes.data.order.totalKobo}`)
       .digest('hex');
 
     const firstWebhook = await reqJson<{ idempotentDuplicate: boolean; paymentStatus: string }>(
-      '/api/payments/webhook',
+      '/api/payments/sandbox/complete',
       {
         method: 'POST',
         headers: { 'x-nitosi-sandbox-sig': validSig },
@@ -406,8 +406,8 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(firstWebhook.data.paymentStatus).toBe('PAID');
     expect(firstWebhook.data.idempotentDuplicate).toBe(false);
 
-    // Replay of same webhook eventId is idempotent
-    const replay = await reqJson<{ idempotentDuplicate: boolean }>('/api/payments/webhook', {
+    // Replay of same eventId is idempotent
+    const replay = await reqJson<{ idempotentDuplicate: boolean }>('/api/payments/sandbox/complete', {
       method: 'POST',
       headers: { 'x-nitosi-sandbox-sig': validSig },
       body: {
@@ -675,11 +675,11 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(orderRes.status).toBe(201);
 
     const flwSig = crypto
-      .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
+      .createHmac('sha256', getSandboxWebhookSecret())
       .update(`${orderRes.data.order.paymentReference}:${orderRes.data.order.totalKobo}`)
       .digest('hex');
 
-    const failRes = await reqJson<{ orderStatus: string; paymentStatus: string }>('/api/payments/webhook', {
+    const failRes = await reqJson<{ orderStatus: string; paymentStatus: string }>('/api/payments/sandbox/complete', {
       method: 'POST',
       headers: { 'x-nitosi-sandbox-sig': flwSig },
       body: {
@@ -710,7 +710,7 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
     expect(retryInit.data.provider).toBe('PAYSTACK');
     expect(retryInit.data.reference).not.toBe(orderRes.data.order.paymentReference);
 
-    const retryPaid = await reqJson<{ orderStatus: string; paymentStatus: string }>('/api/payments/webhook', {
+    const retryPaid = await reqJson<{ orderStatus: string; paymentStatus: string }>('/api/payments/sandbox/complete', {
       method: 'POST',
       headers: { 'x-nitosi-sandbox-sig': retryInit.data.sandboxVerificationToken },
       body: {
@@ -1215,7 +1215,7 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
       expect(capturedFlwBody?.['amount']).toBe(Number((orderRes.data.order.totalKobo / 100).toFixed(2)));
       expect(String(capturedFlwBody?.['redirect_url'])).toContain('https://nitosi.vercel.app/?payment_provider=FLUTTERWAVE');
 
-      // 2. Live Flutterwave HTTP 400 error MUST throw 502 PAYMENT_GATEWAY_ERROR (NEVER fall back to SANDBOX)
+      // 2. Live Flutterwave HTTP 401 error MUST throw 502 PAYMENT_GATEWAY_AUTH_ERROR (NEVER fall back to SANDBOX)
       await expect(
         initializeOrderPayment(authCustomer, orderId, 'FLUTTERWAVE', 'req-2', {
           requestOrigin: 'https://nitosi.vercel.app',
@@ -1225,7 +1225,7 @@ describe('Nítòsí End-to-End API Integration, Safety Gates & Multi-Tenant Secu
               headers: { 'Content-Type': 'application/json' },
             }),
         }),
-      ).rejects.toMatchObject({ statusCode: 502, code: 'PAYMENT_GATEWAY_ERROR' });
+      ).rejects.toMatchObject({ statusCode: 502, code: 'PAYMENT_GATEWAY_AUTH_ERROR' });
 
       // 3. Switching to Paystack rotates reference (no Duplicate Transaction Reference) & uses callback_url
       process.env.PAYSTACK_SECRET_KEY = 'sk_test_live_check';

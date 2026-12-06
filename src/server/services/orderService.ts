@@ -18,6 +18,8 @@ import { createNotificationSafe } from './jobScheduler';
 import { assignPartnerDeliveryForOrder } from './deliveryService';
 import { trackAnalyticsEvent } from './analyticsService';
 import { isPharmacyCheckoutEnabled } from './searchService';
+import { inspectGatewayCredential } from '../config/env';
+import { canUseSandboxPaymentFallback, generatePaymentReference } from './paymentService';
 import { recordAuditLogSafe } from './adminService';
 
 export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promise<OrderRecord[]> {
@@ -143,8 +145,8 @@ export async function createOrder(
 ): Promise<OrderRecord> {
   const nowIso = new Date().toISOString();
   const orderId = crypto.randomUUID();
-  const orderNumber = `ORD-OSG-${crypto.randomInt(1000, 9999)}`;
-  const paymentReference = `${input.paymentProvider === 'FLUTTERWAVE' ? 'FLW' : 'PSK'}-NIT-${Date.now().toString(36).toUpperCase().slice(-4)}${crypto.randomInt(1000, 9999)}`;
+  const orderNumber = `ORD-OSG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const paymentReference = generatePaymentReference(input.paymentProvider);
   const businessId = input.businessId.trim();
   if (!businessId) {
     throw new ConflictError('Business identifier is required.');
@@ -455,10 +457,23 @@ export async function createOrder(
       [crypto.randomUUID(), orderId, initialStatus, initialNote, customer.fullName, nowIso],
     );
 
+    const initialCred = inspectGatewayCredential(input.paymentProvider);
+    const initialPaymentMode: 'LIVE' | 'SANDBOX' =
+      canUseSandboxPaymentFallback() && !initialCred.configured ? 'SANDBOX' : 'LIVE';
+
     await tx.execute(
-      `INSERT INTO payments (id, order_id, provider, reference, amount_kobo, currency, status, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, 'NGN', 'PENDING', $6, $7)`,
-      [crypto.randomUUID(), orderId, input.paymentProvider, paymentReference, totals.totalKobo, nowIso, nowIso],
+      `INSERT INTO payments (id, order_id, provider, reference, amount_kobo, currency, status, payment_mode, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'NGN', 'PENDING', $6, $7, $8)`,
+      [
+        crypto.randomUUID(),
+        orderId,
+        input.paymentProvider,
+        paymentReference,
+        totals.totalKobo,
+        initialPaymentMode,
+        nowIso,
+        nowIso,
+      ],
     );
 
     const fullRow = (await tx.queryOne(

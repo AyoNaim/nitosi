@@ -5,7 +5,7 @@ import { setTestDb, closeDb, getDb, toBool } from '../src/server/db/client';
 import { runMigrations } from '../src/server/db/migrations';
 import { seedInitialData } from '../src/server/db/seed';
 import { createApiApp } from '../src/server/app';
-import { getWebhookSecret, initializeUssdBankCharge } from '../src/server/services/paymentService';
+import { getSandboxWebhookSecret, initializeUssdBankCharge } from '../src/server/services/paymentService';
 import { normalizeNigerianPhone } from '../src/server/services/ussd/africasTalkingAdapter';
 import { createTestPgDb } from './helpers/pgTestDb';
 
@@ -468,13 +468,13 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     expect(reInit.failed).toBe(false);
     expect(reInit.sandboxVerificationToken).toBeTruthy();
 
-    // 28. Underpaid webhook amount MUST be rejected with 409
+    // 28. Underpaid sandbox confirmation MUST be rejected with 409
     const badSig = crypto
-      .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
+      .createHmac('sha256', getSandboxWebhookSecret())
       .update(`${reInit.reference}:${orderRow.total_kobo - 1000}`)
       .digest('hex');
 
-    const underpaidRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+    const underpaidRes = await fetch(`${baseUrl}/api/payments/sandbox/complete`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -491,8 +491,8 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     });
     expect(underpaidRes.status).toBe(409);
 
-    // 26. Exact amount webhook marks USSD order PAID
-    const paidRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+    // 26. Exact amount sandbox confirmation marks USSD order PAID
+    const paidRes = await fetch(`${baseUrl}/api/payments/sandbox/complete`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -512,8 +512,8 @@ describe('Nítòsí Network-Mediated USSD Ordering & Payment Suite (30 Scenarios
     expect(paidJson.paymentStatus).toBe('PAID');
     expect(paidJson.idempotentDuplicate).toBe(false);
 
-    // 27. Duplicate webhook event id returns idempotentDuplicate: true
-    const dupRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+    // 27. Duplicate event id returns idempotentDuplicate: true
+    const dupRes = await fetch(`${baseUrl}/api/payments/sandbox/complete`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

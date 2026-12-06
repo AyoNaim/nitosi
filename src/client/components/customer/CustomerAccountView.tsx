@@ -242,6 +242,7 @@ export function CustomerAccountView({
         }),
       });
       await queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+      await queryClient.invalidateQueries({ queryKey: ['my-notifications'] });
       if (res.paymentStatus === 'PAID') {
         pushToast({
           title: `Payment confirmed for ${retrySession.orderNumber}`,
@@ -270,7 +271,7 @@ export function CustomerAccountView({
     if (!retrySession) return;
     setRetryingOrderId(retrySession.orderId);
     try {
-      const res = await apiFetch<{ paymentStatus: string; orderStatus: string }>('/api/payments/webhook', {
+      const res = await apiFetch<{ paymentStatus: string; orderStatus: string }>('/api/payments/sandbox/complete', {
         method: 'POST',
         headers: retrySession.sandboxVerificationToken
           ? { 'x-nitosi-sandbox-sig': retrySession.sandboxVerificationToken }
@@ -285,6 +286,7 @@ export function CustomerAccountView({
         }),
       });
       await queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+      await queryClient.invalidateQueries({ queryKey: ['my-notifications'] });
       if (res.paymentStatus === 'PAID') {
         pushToast({
           title: `Payment confirmed for ${retrySession.orderNumber}`,

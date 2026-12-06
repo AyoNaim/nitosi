@@ -2,9 +2,10 @@ import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { entityIdSchema, optionalEntityIdSchema } from '../../shared/validation';
 import { requireAuth } from '../middleware/auth';
-import { asyncHandler, AppError } from '../middleware/errorHandler';
+import { asyncHandler, AppError, UnauthorizedError } from '../middleware/errorHandler';
 import { rateLimit } from '../middleware/rateLimit';
 import {
+  completeSandboxPayment,
   initializeOrderPayment,
   verifyAndProcessPaymentWebhook,
   verifyOrderPaymentWithGateway,
@@ -84,10 +85,11 @@ paymentRouter.post(
 );
 
 const normalizedWebhookSchema = z.object({
-  provider: z.enum(['FLUTTERWAVE', 'PAYSTACK']).default('FLUTTERWAVE'),
+  provider: z.enum(['FLUTTERWAVE', 'PAYSTACK']),
   eventId: z.string().min(3),
   reference: z.string().min(3),
-  amountKobo: z.number().int().positive(),
+  amountKobo: z.number().int().nonnegative(),
+  currency: z.string().trim().min(3).max(12).optional(),
   gatewayTransactionId: z.string().min(2),
   status: z.enum(['successful', 'failed']),
 });
@@ -121,7 +123,7 @@ function parseWebhookPayload(req: Request): z.infer<typeof normalizedWebhookSche
   const hasFlwSig = typeof req.headers['verif-hash'] === 'string';
 
   const isPaystack =
-    hasPaystackSig ||
+    (hasPaystackSig && !hasFlwSig) ||
     (!hasFlwSig && Boolean(data.reference) && !data.tx_ref) ||
     event === 'charge.success' ||
     event === 'charge.failed';
@@ -149,7 +151,8 @@ function parseWebhookPayload(req: Request): z.infer<typeof normalizedWebhookSche
     provider,
     eventId: `native:${provider}:${event}:${data.id}:${reference}`,
     reference,
-    amountKobo: Math.max(1, amountKobo),
+    amountKobo,
+    currency: data.currency,
     gatewayTransactionId: String(data.id),
     status,
   };
@@ -160,10 +163,18 @@ paymentRouter.post(
   paymentLimiter,
   asyncHandler(async (req, res) => {
     const body = parseWebhookPayload(req);
+    const hasLiveSig =
+      typeof req.headers['verif-hash'] === 'string' ||
+      typeof req.headers['x-paystack-signature'] === 'string';
+
+    if (req.headers['x-nitosi-sandbox-sig'] && !hasLiveSig) {
+      throw new UnauthorizedError('Sandbox signatures are not accepted on the live webhook endpoint.');
+    }
+
     const signatureHeader =
-      (req.headers['verif-hash'] as string | undefined) ||
-      (req.headers['x-paystack-signature'] as string | undefined) ||
-      (req.headers['x-nitosi-sandbox-sig'] as string | undefined);
+      body.provider === 'FLUTTERWAVE'
+        ? (req.headers['verif-hash'] as string | undefined)
+        : (req.headers['x-paystack-signature'] as string | undefined);
 
     const rawBody = (req as unknown as { rawBody?: string }).rawBody;
 
@@ -172,6 +183,7 @@ paymentRouter.post(
       eventId: body.eventId,
       reference: body.reference,
       amountKobo: body.amountKobo,
+      currency: body.currency,
       gatewayTransactionId: body.gatewayTransactionId,
       status: body.status,
       signatureHeader,
@@ -183,3 +195,34 @@ paymentRouter.post(
   }),
 );
 
+const sandboxCompleteSchema = z.object({
+  provider: z.enum(['FLUTTERWAVE', 'PAYSTACK']),
+  eventId: z.string().min(3),
+  reference: z.string().min(3),
+  amountKobo: z.number().int().positive(),
+  gatewayTransactionId: z.string().min(2),
+  status: z.enum(['successful', 'failed']),
+});
+
+paymentRouter.post(
+  '/sandbox/complete',
+  paymentLimiter,
+  asyncHandler(async (req, res) => {
+    const body = sandboxCompleteSchema.parse(req.body);
+    const sandboxSignatureHeader = req.headers['x-nitosi-sandbox-sig'] as string | undefined;
+
+    const result = await completeSandboxPayment({
+      provider: body.provider,
+      eventId: body.eventId,
+      reference: body.reference,
+      amountKobo: body.amountKobo,
+      gatewayTransactionId: body.gatewayTransactionId,
+      status: body.status,
+      sandboxSignatureHeader,
+      actor: req.authUser ?? undefined,
+      requestId: req.requestId,
+    });
+
+    res.json(result);
+  }),
+);

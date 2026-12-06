@@ -590,10 +590,34 @@ ALTER TABLE ussd_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ussd_callback_events ENABLE ROW LEVEL SECURITY;
 `;
 
+export const PAYMENT_INTEGRITY_MIGRATION_SQL = `
+ALTER TABLE payments
+  ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'LIVE'
+    CHECK (payment_mode IN ('LIVE', 'SANDBOX')),
+  ADD COLUMN IF NOT EXISTS reconciliation_status TEXT NOT NULL DEFAULT 'NONE'
+    CHECK (reconciliation_status IN ('NONE', 'PENDING_RECONCILIATION', 'RECONCILED')),
+  ADD COLUMN IF NOT EXISTS reconciliation_note TEXT,
+  ADD COLUMN IF NOT EXISTS last_error_code TEXT,
+  ADD COLUMN IF NOT EXISTS last_error_message TEXT,
+  ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_payment_webhook_events_ref
+  ON payment_webhook_events (reference);
+
+CREATE INDEX IF NOT EXISTS idx_payments_reconciliation
+  ON payments (reconciliation_status, status)
+  WHERE reconciliation_status <> 'NONE';
+`;
+
 export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '001_initial_nitosi_postgres',
     sql: INITIAL_POSTGRES_MIGRATION_SQL,
+  },
+  {
+    id: '002_payment_integrity_and_reconciliation',
+    sql: PAYMENT_INTEGRITY_MIGRATION_SQL,
   },
 ];
 

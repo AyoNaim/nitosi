@@ -6,6 +6,7 @@ import { createAvailabilityEnquiry } from '../pharmacyService';
 import { NIGERIAN_USSD_BANKS, initializeUssdBankCharge } from '../paymentService';
 import { isPharmacyCheckoutEnabled, universalSearch } from '../searchService';
 import { formatAfricasTalkingResponse, maskPhoneForLog } from './africasTalkingAdapter';
+import { inspectGatewayCredential } from '../../config/env';
 import type {
   NormalizedUssdRequest,
   UssdActionResult,
@@ -927,7 +928,7 @@ async function processSessionStep(
           [orderRow.customer_id],
         );
 
-        const isLiveGateway = Boolean(process.env.FLW_SECRET_KEY?.trim());
+        const isLiveGateway = inspectGatewayCredential('FLUTTERWAVE').configured;
         const hasEmail = Boolean(userRow?.email && userRow.email.includes('@'));
 
         if (isLiveGateway && !hasEmail) {

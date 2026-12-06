@@ -11,7 +11,11 @@ import {
   updateSystemConfiguration,
   verifyOrSuspendBusiness,
 } from '../services/adminService';
-import { refundOrderPayment } from '../services/paymentService';
+import {
+  findInconsistentPaymentRecords,
+  reconcilePendingPayments,
+  refundOrderPayment,
+} from '../services/paymentService';
 import { runPendingBackgroundJobs } from '../services/jobScheduler';
 
 export const adminRouter = Router();
@@ -109,3 +113,24 @@ adminRouter.post(
     res.json(result);
   }),
 );
+
+adminRouter.get(
+  '/payments/inconsistent',
+  asyncHandler(async (_req, res) => {
+    const report = await findInconsistentPaymentRecords();
+    res.json(report);
+  }),
+);
+
+adminRouter.post(
+  '/payments/reconcile',
+  asyncHandler(async (req, res) => {
+    const body = z.object({ limit: z.number().int().min(1).max(100).optional() }).optional().parse(req.body);
+    const summary = await reconcilePendingPayments(req.authUser!, {
+      limit: body?.limit,
+      requestId: req.requestId,
+    });
+    res.json(summary);
+  }),
+);
+

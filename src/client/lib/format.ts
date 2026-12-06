@@ -198,6 +198,15 @@ export function describeOrderStatus(status: OrderStatus): string {
   }
 }
 
+export function isSafeHttpsCheckoutUrl(rawUrl: string | null | undefined): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    return new URL(rawUrl.trim()).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function isOrderNearDestination(order: OrderRecord): boolean {
   return order.status === 'OUT_FOR_DELIVERY' && order.delivery?.isApproachingDestination === true;
 }
@@ -215,11 +224,40 @@ export function getConsumerDeliveryHeadline(order: OrderRecord): {
     };
   }
 
+  if (order.paymentStatus === 'FAILED' || order.status === 'PAYMENT_FAILED') {
+    return {
+      headline: 'Payment was not completed',
+      subtitle: 'No funds were captured. Your order stays saved so you can retry payment anytime.',
+      isNear: false,
+    };
+  }
+
+  if (
+    (order.paymentStatus === 'PENDING' || order.paymentStatus === 'INITIALIZED') &&
+    order.status !== 'CANCELLED' &&
+    order.status !== 'REJECTED' &&
+    order.status !== 'REFUNDED' &&
+    order.status !== 'REFUND_PENDING'
+  ) {
+    const providerLabel = order.paymentProvider === 'PAYSTACK' ? 'Paystack' : 'Flutterwave';
+    return {
+      headline:
+        order.paymentStatus === 'INITIALIZED'
+          ? 'Payment session started — complete checkout'
+          : 'Order saved — awaiting payment',
+      subtitle:
+        order.paymentStatus === 'INITIALIZED'
+          ? `Finish paying with ${providerLabel} or verify payment below so ${order.businessName} can receive your order.`
+          : `Complete payment so ${order.businessName} can receive and prepare your order.`,
+      isNear: false,
+    };
+  }
+
   switch (order.status) {
     case 'PENDING':
       return {
-        headline: 'Order placed — awaiting payment verification',
-        subtitle: 'Complete payment so the store can receive your order immediately.',
+        headline: 'Order placed — payment confirmed',
+        subtitle: `${order.businessName} has received your order and is reviewing it now.`,
         isNear: false,
       };
     case 'AWAITING_PRESCRIPTION_VERIFICATION':
@@ -287,12 +325,6 @@ export function getConsumerDeliveryHeadline(order: OrderRecord): {
       return {
         headline: 'Order cancelled',
         subtitle: 'This order is no longer active.',
-        isNear: false,
-      };
-    case 'PAYMENT_FAILED':
-      return {
-        headline: 'Payment was not completed',
-        subtitle: 'No funds were captured. You can place a new order anytime.',
         isNear: false,
       };
     case 'REFUND_PENDING':

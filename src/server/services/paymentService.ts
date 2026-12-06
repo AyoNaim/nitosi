@@ -3,7 +3,9 @@ import {
   getAppBaseUrl,
   getAppEnvironment,
   getRequiredSessionSecret,
+  inspectGatewayCredential,
   isProductionLikeRuntime,
+  sanitizeGatewaySecret,
 } from '../config/env';
 import { getDb, toBool, toInt, withTransaction } from '../db/client';
 import type { AuthUser } from '../../shared/types';
@@ -15,9 +17,12 @@ import {
   ServiceUnavailableError,
   UnauthorizedError,
 } from '../middleware/errorHandler';
+import { emitStructuredLog } from '../middleware/requestLogger';
 import { createNotificationSafe } from './jobScheduler';
 import { trackAnalyticsEvent } from './analyticsService';
 import { recordAuditLogSafe } from './adminService';
+
+const DEFAULT_GATEWAY_TIMEOUT_MS = 12_000;
 
 export interface PaymentInitializationResult {
   provider: 'FLUTTERWAVE' | 'PAYSTACK';
@@ -40,10 +45,208 @@ export interface PaymentVerificationResult {
   message?: string;
 }
 
-function generatePaymentReference(provider: 'FLUTTERWAVE' | 'PAYSTACK'): string {
+export interface UssdBankChargeResult {
+  provider: 'FLUTTERWAVE';
+  reference: string;
+  orderNumber: string;
+  amountKobo: number;
+  bankCode: string;
+  bankLabel: string;
+  mode: 'LIVE' | 'SANDBOX';
+  failed: boolean;
+  errorCode?: string;
+  bankInstruction: string;
+  sandboxVerificationToken?: string;
+}
+
+export interface PaymentInconsistencyReport {
+  checkedAt: string;
+  initializedOrdersWithoutInitializedPayment: Array<{
+    orderId: string;
+    orderNumber: string;
+    orderPaymentStatus: string;
+    paymentStatus: string | null;
+    provider: string;
+    reference: string;
+  }>;
+  pendingReconciliationPayments: Array<{
+    orderId: string;
+    orderNumber: string;
+    provider: string;
+    reference: string;
+    reconciliationNote: string | null;
+    lastErrorCode: string | null;
+  }>;
+  providerOrReferenceMismatches: Array<{
+    orderId: string;
+    orderNumber: string;
+    orderProvider: string;
+    paymentProvider: string | null;
+    orderReference: string;
+    paymentReference: string | null;
+  }>;
+  amountMismatches: Array<{
+    orderId: string;
+    orderNumber: string;
+    orderTotalKobo: number;
+    paymentAmountKobo: number | null;
+  }>;
+  paidWithoutVerifiedGatewayRecord: Array<{
+    orderId: string;
+    orderNumber: string;
+    orderPaymentStatus: string;
+    paymentStatus: string | null;
+    paymentMode: string | null;
+    gatewayTransactionId: string | null;
+    verifiedWebhookEventsCount: number;
+  }>;
+  paidParityMismatches: Array<{
+    orderId: string;
+    orderNumber: string;
+    orderPaymentStatus: string;
+    paymentStatus: string | null;
+  }>;
+  duplicateReferenceWebhookEvents: Array<{
+    reference: string;
+    eventCount: number;
+  }>;
+}
+
+export interface PaymentReconciliationItemResult {
+  orderId: string;
+  orderNumber: string;
+  provider: 'FLUTTERWAVE' | 'PAYSTACK';
+  reference: string;
+  outcome: 'SETTLED' | 'MARKED_FAILED' | 'STILL_PENDING' | 'UNRESOLVED';
+  detail: string;
+}
+
+export interface PaymentReconciliationSummary {
+  checkedCount: number;
+  settledCount: number;
+  failedCount: number;
+  unresolvedCount: number;
+  results: PaymentReconciliationItemResult[];
+}
+
+class GatewayTimeoutError extends Error {
+  constructor(message = 'Gateway request timed out.') {
+    super(message);
+    this.name = 'GatewayTimeoutError';
+  }
+}
+
+const orderPaymentLocks = new Map<string, Promise<void>>();
+
+async function withOrderPaymentLock<T>(orderId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = orderPaymentLocks.get(orderId) || Promise.resolve();
+  let releaseCurrent!: () => void;
+  const currentDone = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = previous.catch(() => undefined).then(() => currentDone);
+  orderPaymentLocks.set(orderId, chained);
+
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent();
+    if (orderPaymentLocks.get(orderId) === chained) {
+      orderPaymentLocks.delete(orderId);
+    }
+  }
+}
+
+async function fetchWithTimeout(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_GATEWAY_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = init.signal;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new GatewayTimeoutError(`Gateway request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (
+      timedOut ||
+      err instanceof GatewayTimeoutError ||
+      (err instanceof Error && err.name === 'AbortError' && timedOut)
+    ) {
+      throw new GatewayTimeoutError(`Gateway request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+async function parseGatewayJsonResponse(
+  resp: Response,
+  provider: 'FLUTTERWAVE' | 'PAYSTACK',
+  requestId?: string,
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; rawSnippet: string }> {
+  const rawText = await resp.text().catch(() => '');
+  if (!rawText || !rawText.trim()) {
+    emitStructuredLog('error', 'payment_gateway_empty_response', {
+      requestId,
+      provider,
+      httpStatus: resp.status,
+    });
+    return { ok: false, rawSnippet: '' };
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      emitStructuredLog('error', 'payment_gateway_malformed_response', {
+        requestId,
+        provider,
+        httpStatus: resp.status,
+      });
+      return { ok: false, rawSnippet: rawText.slice(0, 120) };
+    }
+    return { ok: true, data: parsed as Record<string, unknown> };
+  } catch {
+    emitStructuredLog('error', 'payment_gateway_invalid_json', {
+      requestId,
+      provider,
+      httpStatus: resp.status,
+    });
+    return { ok: false, rawSnippet: rawText.slice(0, 120) };
+  }
+}
+
+function isGatewayAuthFailure(httpStatus: number, message: string): boolean {
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  return /invalid\s+(authorization\s+)?key|invalid\s+secret|unauthorized|authentication\s+failed|bearer/i.test(
+    message,
+  );
+}
+
+export function generatePaymentReference(provider: 'FLUTTERWAVE' | 'PAYSTACK'): string {
   const prefix = provider === 'FLUTTERWAVE' ? 'FLW' : 'PSK';
-  const timePart = Date.now().toString(36).toUpperCase().slice(-4);
-  const randPart = crypto.randomInt(1000, 9999);
+  const timePart = Date.now().toString(36).toUpperCase().slice(-5);
+  const randPart = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `${prefix}-NIT-${timePart}${randPart}`;
 }
 
@@ -100,18 +303,98 @@ function timingSafeHexOrStringEqual(actual: string, expected: string): boolean {
 }
 
 function getDeterministicSandboxWebhookSecret(): string {
-  // Deterministic across serverless instances sharing SESSION_SECRET
   return crypto
     .createHmac('sha256', getRequiredSessionSecret())
     .update('nitosi-sandbox-webhook-v1')
     .digest('hex');
 }
 
+export function getSandboxWebhookSecret(): string {
+  if (!canUseSandboxPaymentFallback()) {
+    throw new ForbiddenError('Sandbox payment verification is disabled in this environment.');
+  }
+  return getDeterministicSandboxWebhookSecret();
+}
+
+export function signSandboxWebhookPayload(
+  _provider: 'FLUTTERWAVE' | 'PAYSTACK',
+  reference: string,
+  amountKobo: number,
+): string {
+  return crypto
+    .createHmac('sha256', getSandboxWebhookSecret())
+    .update(`${reference}:${amountKobo}`)
+    .digest('hex');
+}
+
+// Live gateway webhook secrets only. Never falls back to sandbox secrets.
 export function getWebhookSecret(provider: 'FLUTTERWAVE' | 'PAYSTACK'): string {
   if (provider === 'FLUTTERWAVE') {
-    return process.env.FLW_WEBHOOK_HASH?.trim() || getDeterministicSandboxWebhookSecret();
+    return sanitizeGatewaySecret(process.env.FLW_WEBHOOK_HASH);
   }
-  return process.env.PAYSTACK_SECRET_KEY?.trim() || getDeterministicSandboxWebhookSecret();
+  return sanitizeGatewaySecret(process.env.PAYSTACK_SECRET_KEY);
+}
+
+async function recordPaymentErrorDiagnosticBestEffort(params: {
+  orderId: string;
+  errorCode: string;
+  errorMessage: string;
+  pendingReconciliationNote?: string;
+}): Promise<void> {
+  try {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    if (params.pendingReconciliationNote) {
+      await db.execute(
+        `UPDATE payments
+         SET reconciliation_status = 'PENDING_RECONCILIATION',
+             reconciliation_note = $1,
+             last_error_code = $2,
+             last_error_message = $3,
+             updated_at = $4
+         WHERE order_id = $5`,
+        [
+          params.pendingReconciliationNote.slice(0, 400),
+          params.errorCode.slice(0, 80),
+          params.errorMessage.slice(0, 300),
+          nowIso,
+          params.orderId,
+        ],
+      );
+    } else {
+      await db.execute(
+        `UPDATE payments
+         SET last_error_code = $1,
+             last_error_message = $2,
+             updated_at = $3
+         WHERE order_id = $4`,
+        [params.errorCode.slice(0, 80), params.errorMessage.slice(0, 300), nowIso, params.orderId],
+      );
+    }
+  } catch (err) {
+    emitStructuredLog('error', 'payment_diagnostic_update_failed', {
+      orderId: params.orderId,
+      errorCode: params.errorCode,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function getInvalidCredentialUserMessage(
+  provider: 'FLUTTERWAVE' | 'PAYSTACK',
+  issue: string,
+): string {
+  const label = provider === 'PAYSTACK' ? 'Paystack' : 'Flutterwave';
+  if (issue === 'PUBLIC_KEY_USED') {
+    return `${label} secret key is misconfigured (a public key was provided instead of a secret key).`;
+  }
+  if (issue === 'CONTAINS_WHITESPACE') {
+    return `${label} secret key contains invalid whitespace or formatting.`;
+  }
+  if (issue === 'PLACEHOLDER') {
+    return `${label} secret key uses a placeholder value and is not ready for checkout.`;
+  }
+  return `${label} credentials are invalid on the server.`;
 }
 
 export async function initializeOrderPayment(
@@ -122,234 +405,398 @@ export async function initializeOrderPayment(
   options?: {
     requestOrigin?: string;
     fetchFn?: typeof fetch;
+    timeoutMs?: number;
   },
 ): Promise<PaymentInitializationResult> {
   const cleanOrderId = orderId.trim();
-  const db = getDb();
-  const order = await db.queryOne<{
-    id: string;
-    customer_id: string;
-    order_number: string;
-    total_kobo: number;
-    status: string;
-    payment_status: string;
-    payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
-    payment_reference: string;
-    requires_pharmacist_confirmation: boolean | number;
-    requires_prescription_validation: boolean | number;
-  }>(
-    `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
-            payment_provider, payment_reference, requires_pharmacist_confirmation, requires_prescription_validation
-     FROM orders WHERE id = $1 LIMIT 1`,
-    [cleanOrderId],
-  );
 
-  if (!order) throw new NotFoundError('Order not found.');
-  if (order.customer_id !== customer.id) throw new ForbiddenError('Cannot initialize payment for another customer.');
-  if (order.payment_status === 'PAID') throw new ConflictError('Order is already paid.');
-
-  const totalKobo = toInt(order.total_kobo);
-  if (totalKobo <= 0) {
-    throw new ConflictError('Order total must be greater than zero to initialize payment.');
-  }
-
-  const provider = overrideProvider || order.payment_provider;
-  const flwKey = process.env.FLW_SECRET_KEY?.trim();
-  const paystackKey = process.env.PAYSTACK_SECRET_KEY?.trim();
-
-  if (provider === 'FLUTTERWAVE' && !flwKey && !canUseSandboxPaymentFallback()) {
-    throw new ServiceUnavailableError(
-      'PAYMENT_GATEWAY_NOT_CONFIGURED',
-      'Flutterwave checkout is not configured on the server. Set FLW_SECRET_KEY in environment variables.',
+  return withOrderPaymentLock(cleanOrderId, async () => {
+    const db = getDb();
+    const order = await db.queryOne<{
+      id: string;
+      customer_id: string;
+      order_number: string;
+      total_kobo: number;
+      status: string;
+      payment_status: string;
+      payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
+      payment_reference: string;
+      requires_pharmacist_confirmation: boolean | number;
+      requires_prescription_validation: boolean | number;
+      reconciliation_status: string | null;
+    }>(
+      `SELECT o.id, o.customer_id, o.order_number, o.total_kobo, o.status, o.payment_status,
+              o.payment_provider, o.payment_reference,
+              o.requires_pharmacist_confirmation, o.requires_prescription_validation,
+              p.reconciliation_status
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE o.id = $1
+       LIMIT 1`,
+      [cleanOrderId],
     );
-  }
-  if (provider === 'PAYSTACK' && !paystackKey && !canUseSandboxPaymentFallback()) {
-    throw new ServiceUnavailableError(
-      'PAYMENT_GATEWAY_NOT_CONFIGURED',
-      'Paystack checkout is not configured on the server. Set PAYSTACK_SECRET_KEY in environment variables.',
-    );
-  }
 
-  const shouldRotateReference =
-    order.payment_status !== 'PENDING' ||
-    order.status === 'PAYMENT_FAILED' ||
-    provider !== order.payment_provider;
+    if (!order) throw new NotFoundError('Order not found.');
+    if (order.customer_id !== customer.id) throw new ForbiddenError('Cannot initialize payment for another customer.');
+    if (order.payment_status === 'PAID') throw new ConflictError('Order is already paid.');
+    if (order.payment_status === 'REFUNDED' || order.status === 'CANCELLED' || order.status === 'REJECTED') {
+      throw new ConflictError('This order can no longer be paid.');
+    }
 
-  const paymentReference = shouldRotateReference
-    ? generatePaymentReference(provider)
-    : order.payment_reference;
+    const totalKobo = toInt(order.total_kobo);
+    if (totalKobo <= 0) {
+      throw new ConflictError('Order total must be greater than zero to initialize payment.');
+    }
 
-  const restoredStatus =
-    order.status === 'PAYMENT_FAILED'
-      ? toBool(order.requires_prescription_validation)
-        ? 'AWAITING_PRESCRIPTION_VERIFICATION'
-        : toBool(order.requires_pharmacist_confirmation)
-          ? 'AWAITING_PHARMACY_CONFIRMATION'
-          : 'PENDING'
-      : order.status;
+    const provider = overrideProvider || order.payment_provider;
+    const cred = inspectGatewayCredential(provider);
+    const providerLabel = provider === 'PAYSTACK' ? 'Paystack' : 'Flutterwave';
+    const envVarName = provider === 'PAYSTACK' ? 'PAYSTACK_SECRET_KEY' : 'FLW_SECRET_KEY';
 
-  const fetchImpl = options?.fetchFn || fetch;
-  const appOrigin = resolveCheckoutOrigin(options?.requestOrigin);
-  const customerEmail = resolveGatewayCustomerEmail(customer);
-  const callbackUrl = `${appOrigin}/?payment_provider=${provider}&payment_ref=${encodeURIComponent(paymentReference)}&order_id=${encodeURIComponent(cleanOrderId)}`;
-
-  let liveCheckoutUrl: string | null = null;
-
-  if (provider === 'FLUTTERWAVE' && flwKey) {
-    try {
-      const resp = await fetchImpl('https://api.flutterwave.com/v3/payments', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${flwKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          tx_ref: paymentReference,
-          amount: Number((totalKobo / 100).toFixed(2)),
-          currency: 'NGN',
-          redirect_url: callbackUrl,
-          customer: {
-            email: customerEmail,
-            name: customer.fullName,
-            phonenumber: customer.phone || '',
-          },
-          meta: {
-            orderId: cleanOrderId,
-            orderNumber: order.order_number,
-            customerId: customer.id,
-          },
-          customizations: {
-            title: 'Nítòsí Osogbo Order',
-            description: `Order ${order.order_number}`,
-          },
-        }),
-      });
-      const json = (await resp.json().catch(() => ({}))) as {
-        status?: string;
-        message?: string;
-        data?: { link?: string };
-      };
-      const checkoutUrl = sanitizeHttpsCheckoutUrl(json.data?.link);
-      if (!resp.ok || json.status !== 'success' || !checkoutUrl) {
-        throw new AppError(
-          502,
-          'PAYMENT_GATEWAY_ERROR',
-          json.message || 'Flutterwave could not initialize this payment session. Please try again.',
+    if (!cred.configured) {
+      if (!canUseSandboxPaymentFallback()) {
+        emitStructuredLog('error', 'payment_gateway_not_configured', {
+          requestId,
+          orderId: cleanOrderId,
+          provider,
+          keyConfigured: false,
+          prefixClassification: cred.prefixClassification,
+        });
+        await recordPaymentErrorDiagnosticBestEffort({
+          orderId: cleanOrderId,
+          errorCode: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          errorMessage: `${envVarName} is missing in ${getAppEnvironment()} environment.`,
+        });
+        throw new ServiceUnavailableError(
+          'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          `${providerLabel} checkout is not configured on the server. Set ${envVarName} in environment variables.`,
         );
       }
-      liveCheckoutUrl = checkoutUrl;
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      throw new AppError(
-        502,
-        'PAYMENT_GATEWAY_ERROR',
-        'Unable to reach Flutterwave payment gateway right now. Please try again.',
-      );
-    }
-  } else if (provider === 'PAYSTACK' && paystackKey) {
-    try {
-      const resp = await fetchImpl('https://api.paystack.co/transaction/initialize', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${paystackKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          reference: paymentReference,
-          amount: totalKobo,
-          currency: 'NGN',
-          email: customerEmail,
-          callback_url: callbackUrl,
-          metadata: {
-            orderId: cleanOrderId,
-            orderNumber: order.order_number,
-            customerId: customer.id,
-          },
-        }),
+    } else if (!cred.validFormat || !cred.key) {
+      emitStructuredLog('error', 'payment_gateway_invalid_credential', {
+        requestId,
+        orderId: cleanOrderId,
+        provider,
+        keyConfigured: true,
+        issue: cred.issue,
+        prefixClassification: cred.prefixClassification,
       });
-      const json = (await resp.json().catch(() => ({}))) as {
-        status?: boolean;
-        message?: string;
-        data?: { authorization_url?: string };
-      };
-      const checkoutUrl = sanitizeHttpsCheckoutUrl(json.data?.authorization_url);
-      if (!resp.ok || !json.status || !checkoutUrl) {
+      const safeMessage = getInvalidCredentialUserMessage(provider, cred.issue);
+      await recordPaymentErrorDiagnosticBestEffort({
+        orderId: cleanOrderId,
+        errorCode: 'PAYMENT_GATEWAY_AUTH_ERROR',
+        errorMessage: `${cred.issue} (${cred.prefixClassification})`,
+      });
+      throw new AppError(502, 'PAYMENT_GATEWAY_AUTH_ERROR', safeMessage);
+    }
+
+    const shouldRotateReference =
+      order.payment_status !== 'PENDING' ||
+      order.status === 'PAYMENT_FAILED' ||
+      provider !== order.payment_provider ||
+      order.reconciliation_status === 'PENDING_RECONCILIATION';
+
+    const paymentReference = shouldRotateReference
+      ? generatePaymentReference(provider)
+      : order.payment_reference;
+
+    const restoredStatus =
+      order.status === 'PAYMENT_FAILED'
+        ? toBool(order.requires_prescription_validation)
+          ? 'AWAITING_PRESCRIPTION_VERIFICATION'
+          : toBool(order.requires_pharmacist_confirmation)
+            ? 'AWAITING_PHARMACY_CONFIRMATION'
+            : 'PENDING'
+        : order.status;
+
+    const fetchImpl = options?.fetchFn || fetch;
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
+    const appOrigin = resolveCheckoutOrigin(options?.requestOrigin);
+    const customerEmail = resolveGatewayCustomerEmail(customer);
+    const callbackUrl = `${appOrigin}/?payment_provider=${provider}&payment_ref=${encodeURIComponent(paymentReference)}&order_id=${encodeURIComponent(cleanOrderId)}`;
+
+    let liveCheckoutUrl: string | null = null;
+
+    if (cred.validFormat && cred.key) {
+      try {
+        const endpointUrl =
+          provider === 'FLUTTERWAVE'
+            ? 'https://api.flutterwave.com/v3/payments'
+            : 'https://api.paystack.co/transaction/initialize';
+
+        const payload =
+          provider === 'FLUTTERWAVE'
+            ? {
+                tx_ref: paymentReference,
+                amount: Number((totalKobo / 100).toFixed(2)),
+                currency: 'NGN',
+                redirect_url: callbackUrl,
+                customer: {
+                  email: customerEmail,
+                  name: customer.fullName,
+                  phonenumber: customer.phone || '',
+                },
+                meta: {
+                  orderId: cleanOrderId,
+                  orderNumber: order.order_number,
+                  customerId: customer.id,
+                },
+                customizations: {
+                  title: 'Nítòsí Osogbo Order',
+                  description: `Order ${order.order_number}`,
+                },
+              }
+            : {
+                reference: paymentReference,
+                amount: totalKobo,
+                currency: 'NGN',
+                email: customerEmail,
+                callback_url: callbackUrl,
+                metadata: {
+                  orderId: cleanOrderId,
+                  orderNumber: order.order_number,
+                  customerId: customer.id,
+                },
+              };
+
+        const resp = await fetchWithTimeout(
+          fetchImpl,
+          endpointUrl,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.key}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+          },
+          timeoutMs,
+        );
+
+        const parsed = await parseGatewayJsonResponse(resp, provider, requestId);
+        if (!parsed.ok) {
+          await recordPaymentErrorDiagnosticBestEffort({
+            orderId: cleanOrderId,
+            errorCode: 'PAYMENT_GATEWAY_INVALID_RESPONSE',
+            errorMessage: `${providerLabel} returned an unreadable response (HTTP ${resp.status}).`,
+          });
+          throw new AppError(
+            502,
+            'PAYMENT_GATEWAY_INVALID_RESPONSE',
+            `${providerLabel} returned a malformed response while starting checkout. Please try again.`,
+          );
+        }
+
+        const json = parsed.data as {
+          status?: boolean | string;
+          message?: string;
+          data?: { authorization_url?: string; link?: string };
+        };
+
+        const rawGatewayMessage = typeof json.message === 'string' ? json.message.trim() : '';
+        const gatewayAccepted =
+          provider === 'FLUTTERWAVE'
+            ? resp.ok && json.status === 'success'
+            : resp.ok && json.status === true;
+
+        if (!gatewayAccepted) {
+          const authFailed = isGatewayAuthFailure(resp.status, rawGatewayMessage);
+          const errorCode = authFailed ? 'PAYMENT_GATEWAY_AUTH_ERROR' : 'PAYMENT_GATEWAY_ERROR';
+
+          emitStructuredLog('error', 'payment_gateway_init_rejected', {
+            requestId,
+            orderId: cleanOrderId,
+            provider,
+            keyConfigured: true,
+            prefixClassification: cred.prefixClassification,
+            httpStatus: resp.status,
+            errorCategory: errorCode,
+            gatewayMessage: rawGatewayMessage || null,
+          });
+
+          await recordPaymentErrorDiagnosticBestEffort({
+            orderId: cleanOrderId,
+            errorCode,
+            errorMessage: rawGatewayMessage || `${providerLabel} HTTP ${resp.status}`,
+          });
+
+          throw new AppError(
+            502,
+            errorCode,
+            authFailed
+              ? rawGatewayMessage || `${providerLabel} authentication failed. Verify ${envVarName} configuration.`
+              : rawGatewayMessage || `${providerLabel} could not initialize this payment session. Please try again.`,
+          );
+        }
+
+        const rawCheckoutUrl =
+          provider === 'FLUTTERWAVE' ? json.data?.link : json.data?.authorization_url;
+        const checkoutUrl = sanitizeHttpsCheckoutUrl(rawCheckoutUrl);
+        if (!checkoutUrl) {
+          emitStructuredLog('error', 'payment_gateway_missing_checkout_url', {
+            requestId,
+            orderId: cleanOrderId,
+            provider,
+            httpStatus: resp.status,
+          });
+          await recordPaymentErrorDiagnosticBestEffort({
+            orderId: cleanOrderId,
+            errorCode: 'PAYMENT_GATEWAY_INVALID_RESPONSE',
+            errorMessage: `${providerLabel} accepted initialization without a valid HTTPS checkout URL.`,
+          });
+          throw new AppError(
+            502,
+            'PAYMENT_GATEWAY_INVALID_RESPONSE',
+            `${providerLabel} did not return a valid secure checkout URL. Please try again.`,
+          );
+        }
+
+        liveCheckoutUrl = checkoutUrl;
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+
+        if (err instanceof GatewayTimeoutError) {
+          emitStructuredLog('error', 'payment_gateway_timeout', {
+            requestId,
+            orderId: cleanOrderId,
+            provider,
+            reference: paymentReference,
+            prefixClassification: cred.prefixClassification,
+          });
+          await recordPaymentErrorDiagnosticBestEffort({
+            orderId: cleanOrderId,
+            errorCode: 'PAYMENT_GATEWAY_TIMEOUT',
+            errorMessage: err.message,
+            pendingReconciliationNote: `Attempted ${provider} checkout (${paymentReference}) timed out awaiting gateway response.`,
+          });
+          throw new AppError(
+            504,
+            'PAYMENT_GATEWAY_TIMEOUT',
+            `${providerLabel} took too long to respond. Your order is saved safely — please retry payment.`,
+          );
+        }
+
+        emitStructuredLog('error', 'payment_gateway_network_error', {
+          requestId,
+          orderId: cleanOrderId,
+          provider,
+          prefixClassification: cred.prefixClassification,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        await recordPaymentErrorDiagnosticBestEffort({
+          orderId: cleanOrderId,
+          errorCode: 'PAYMENT_GATEWAY_NETWORK_ERROR',
+          errorMessage: err instanceof Error ? err.message : 'Network error',
+        });
         throw new AppError(
           502,
-          'PAYMENT_GATEWAY_ERROR',
-          json.message || 'Paystack could not initialize this payment session. Please try again.',
+          'PAYMENT_GATEWAY_NETWORK_ERROR',
+          `Unable to reach ${providerLabel} payment gateway right now. Please try again.`,
         );
       }
-      liveCheckoutUrl = checkoutUrl;
+    }
+
+    const paymentMode: 'LIVE' | 'SANDBOX' = liveCheckoutUrl ? 'LIVE' : 'SANDBOX';
+    const nowIso = new Date().toISOString();
+
+    try {
+      await withTransaction(async (tx) => {
+        const lockedOrder = await tx.queryOne<{ payment_status: string }>(
+          'SELECT payment_status FROM orders WHERE id = $1 LIMIT 1 FOR UPDATE',
+          [cleanOrderId],
+        );
+        if (!lockedOrder) throw new NotFoundError('Order not found.');
+        if (lockedOrder.payment_status === 'PAID') {
+          throw new ConflictError('Order is already paid.');
+        }
+
+        await tx.execute(
+          `UPDATE orders
+           SET payment_status = 'INITIALIZED',
+               payment_provider = $1,
+               payment_reference = $2,
+               status = $3,
+               updated_at = $4
+           WHERE id = $5`,
+          [provider, paymentReference, restoredStatus, nowIso, cleanOrderId],
+        );
+
+        await tx.execute(
+          `UPDATE payments
+           SET status = 'INITIALIZED',
+               provider = $1,
+               reference = $2,
+               payment_mode = $3,
+               reconciliation_status = 'NONE',
+               reconciliation_note = NULL,
+               last_error_code = NULL,
+               last_error_message = NULL,
+               updated_at = $4
+           WHERE order_id = $5`,
+          [provider, paymentReference, paymentMode, nowIso, cleanOrderId],
+        );
+      });
     } catch (err) {
       if (err instanceof AppError) throw err;
+
+      emitStructuredLog('error', 'payment_state_persistence_failed', {
+        requestId,
+        orderId: cleanOrderId,
+        provider,
+        reference: paymentReference,
+        mode: paymentMode,
+        message: err instanceof Error ? err.message : String(err),
+      });
+
+      if (liveCheckoutUrl) {
+        await recordPaymentErrorDiagnosticBestEffort({
+          orderId: cleanOrderId,
+          errorCode: 'PAYMENT_STATE_PERSISTENCE_ERROR',
+          errorMessage: err instanceof Error ? err.message : 'Failed to persist initialized payment state.',
+          pendingReconciliationNote: `${provider} checkout session (${paymentReference}) was created by the gateway, but persisting INITIALIZED state failed.`,
+        });
+      }
+
       throw new AppError(
-        502,
-        'PAYMENT_GATEWAY_ERROR',
-        'Unable to reach Paystack payment gateway right now. Please try again.',
+        500,
+        'PAYMENT_STATE_PERSISTENCE_ERROR',
+        'Checkout session could not be recorded safely. Please check your order status or retry payment.',
       );
     }
-  }
 
-  const nowIso = new Date().toISOString();
-  await withTransaction(async (tx) => {
-    await tx.execute(
-      `UPDATE orders
-       SET payment_status = 'INITIALIZED',
-           payment_provider = $1,
-           payment_reference = $2,
-           status = $3,
-           updated_at = $4
-       WHERE id = $5`,
-      [provider, paymentReference, restoredStatus, nowIso, cleanOrderId],
-    );
+    await recordAuditLogSafe({
+      actor: customer,
+      action: 'PAYMENT_INITIALIZED',
+      entityType: 'ORDER',
+      entityId: cleanOrderId,
+      requestId,
+      details: `Payment initialized via ${provider} (${paymentMode}) for ${order.order_number}`,
+      metadata: { provider, reference: paymentReference, amountKobo: totalKobo, mode: paymentMode },
+    });
 
-    await tx.execute(
-      `UPDATE payments
-       SET status = 'INITIALIZED',
-           provider = $1,
-           reference = $2,
-           updated_at = $3
-       WHERE order_id = $4`,
-      [provider, paymentReference, nowIso, cleanOrderId],
-    );
-  });
+    if (liveCheckoutUrl) {
+      return {
+        provider,
+        reference: paymentReference,
+        amountKobo: totalKobo,
+        currency: 'NGN',
+        mode: 'LIVE',
+        checkoutUrl: liveCheckoutUrl,
+      };
+    }
 
-  await recordAuditLogSafe({
-    actor: customer,
-    action: 'PAYMENT_INITIALIZED',
-    entityType: 'ORDER',
-    entityId: cleanOrderId,
-    requestId,
-    details: `Payment initialized via ${provider} for ${order.order_number}`,
-    metadata: { provider, reference: paymentReference, amountKobo: totalKobo },
-  });
+    const sandboxSig = signSandboxWebhookPayload(provider, paymentReference, totalKobo);
 
-  if (liveCheckoutUrl) {
     return {
       provider,
       reference: paymentReference,
       amountKobo: totalKobo,
       currency: 'NGN',
-      mode: 'LIVE',
-      checkoutUrl: liveCheckoutUrl,
+      mode: 'SANDBOX',
+      checkoutUrl: null,
+      sandboxVerificationToken: sandboxSig,
     };
-  }
-
-  const sandboxSig = crypto
-    .createHmac('sha256', getWebhookSecret(provider))
-    .update(`${paymentReference}:${totalKobo}`)
-    .digest('hex');
-
-  return {
-    provider,
-    reference: paymentReference,
-    amountKobo: totalKobo,
-    currency: 'NGN',
-    mode: 'SANDBOX',
-    checkoutUrl: null,
-    sandboxVerificationToken: sandboxSig,
-  };
+  });
 }
 
 export const NIGERIAN_USSD_BANKS = [
@@ -361,19 +808,6 @@ export const NIGERIAN_USSD_BANKS = [
   { code: '050', label: 'Ecobank', dialHint: '*326#' },
 ] as const;
 
-export interface UssdBankChargeResult {
-  provider: 'FLUTTERWAVE';
-  reference: string;
-  orderNumber: string;
-  amountKobo: number;
-  bankCode: string;
-  bankLabel: string;
-  mode: 'LIVE' | 'SANDBOX';
-  failed: boolean;
-  bankInstruction: string;
-  sandboxVerificationToken?: string;
-}
-
 export async function initializeUssdBankCharge(params: {
   orderId: string;
   customerId: string;
@@ -381,107 +815,275 @@ export async function initializeUssdBankCharge(params: {
   customerPhone: string;
   customerEmail?: string | null;
   customerName?: string;
+  requestId?: string;
+  timeoutMs?: number;
   fetchFn?: typeof fetch;
 }): Promise<UssdBankChargeResult> {
-  const db = getDb();
   const bank = NIGERIAN_USSD_BANKS.find((b) => b.code === params.bankCode);
   if (!bank) {
     throw new ConflictError('Unsupported Nigerian bank USSD code.');
   }
 
-  const order = await db.queryOne<{
-    id: string;
-    customer_id: string;
-    order_number: string;
-    total_kobo: number;
-    status: string;
-    payment_status: string;
-    payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
-    payment_reference: string;
-  }>(
-    `SELECT id, customer_id, order_number, total_kobo, status, payment_status,
-            payment_provider, payment_reference
-     FROM orders WHERE id = $1 LIMIT 1`,
-    [params.orderId],
-  );
-
-  if (!order) throw new NotFoundError('Order not found.');
-  if (order.customer_id !== params.customerId) {
-    throw new ForbiddenError('Cannot initialize USSD payment for another customer.');
-  }
-  if (order.payment_status === 'PAID') {
-    throw new ConflictError('Order is already paid.');
-  }
-
-  const totalKobo = toInt(order.total_kobo);
-  const paymentReference =
-    order.payment_provider === 'FLUTTERWAVE' && order.payment_status === 'PENDING'
-      ? order.payment_reference
-      : generatePaymentReference('FLUTTERWAVE');
-
-  const nowIso = new Date().toISOString();
-  await withTransaction(async (tx) => {
-    await tx.execute(
-      `UPDATE orders
-       SET payment_status = 'INITIALIZED',
-           payment_provider = 'FLUTTERWAVE',
-           payment_reference = $1,
-           updated_at = $2
-       WHERE id = $3`,
-      [paymentReference, nowIso, order.id],
+  return withOrderPaymentLock(params.orderId.trim(), async () => {
+    const db = getDb();
+    const order = await db.queryOne<{
+      id: string;
+      customer_id: string;
+      order_number: string;
+      total_kobo: number;
+      status: string;
+      payment_status: string;
+      payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
+      payment_reference: string;
+      reconciliation_status: string | null;
+    }>(
+      `SELECT o.id, o.customer_id, o.order_number, o.total_kobo, o.status, o.payment_status,
+              o.payment_provider, o.payment_reference, p.reconciliation_status
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE o.id = $1 LIMIT 1`,
+      [params.orderId.trim()],
     );
 
-    await tx.execute(
-      `UPDATE payments
-       SET status = 'INITIALIZED',
-           provider = 'FLUTTERWAVE',
-           reference = $1,
-           updated_at = $2
-       WHERE order_id = $3`,
-      [paymentReference, nowIso, order.id],
-    );
-  });
+    if (!order) throw new NotFoundError('Order not found.');
+    if (order.customer_id !== params.customerId) {
+      throw new ForbiddenError('Cannot initialize USSD payment for another customer.');
+    }
+    if (order.payment_status === 'PAID') {
+      throw new ConflictError('Order is already paid.');
+    }
 
-  const flwKey = process.env.FLW_SECRET_KEY?.trim();
-  const email = params.customerEmail?.trim() || '';
-  const fetchImpl = params.fetchFn || fetch;
+    const totalKobo = toInt(order.total_kobo);
+    if (totalKobo <= 0) {
+      throw new ConflictError('Order total must be greater than zero to initialize payment.');
+    }
 
-  if (flwKey && email.includes('@')) {
-    try {
-      const resp = await fetchImpl('https://api.flutterwave.com/v3/charges?type=ussd', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${flwKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          tx_ref: paymentReference,
-          account_bank: bank.code,
-          amount: Number((totalKobo / 100).toFixed(2)),
-          currency: 'NGN',
-          email,
-          phone_number: params.customerPhone,
-          fullname: params.customerName || 'Nitosi Customer',
-        }),
+    const cred = inspectGatewayCredential('FLUTTERWAVE');
+    if (!cred.configured) {
+      if (!canUseSandboxPaymentFallback()) {
+        emitStructuredLog('error', 'ussd_gateway_not_configured', {
+          requestId: params.requestId,
+          orderId: order.id,
+          provider: 'FLUTTERWAVE',
+          keyConfigured: false,
+        });
+        await recordPaymentErrorDiagnosticBestEffort({
+          orderId: order.id,
+          errorCode: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          errorMessage: 'FLW_SECRET_KEY is missing in environment variables.',
+        });
+        throw new ServiceUnavailableError(
+          'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          'Flutterwave USSD checkout is not configured on the server. Set FLW_SECRET_KEY in environment variables.',
+        );
+      }
+    } else if (!cred.validFormat || !cred.key) {
+      emitStructuredLog('error', 'ussd_gateway_invalid_credential', {
+        requestId: params.requestId,
+        orderId: order.id,
+        provider: 'FLUTTERWAVE',
+        issue: cred.issue,
+        prefixClassification: cred.prefixClassification,
       });
+      const safeMsg = getInvalidCredentialUserMessage('FLUTTERWAVE', cred.issue);
+      await recordPaymentErrorDiagnosticBestEffort({
+        orderId: order.id,
+        errorCode: 'PAYMENT_GATEWAY_AUTH_ERROR',
+        errorMessage: `${cred.issue} (${cred.prefixClassification})`,
+      });
+      throw new AppError(502, 'PAYMENT_GATEWAY_AUTH_ERROR', safeMsg);
+    }
 
-      const json = (await resp.json().catch(() => ({}))) as {
-        status?: string;
-        message?: string;
-        meta?: { authorization?: { note?: string } };
-        data?: {
-          payment_code?: string;
+    const shouldRotateReference =
+      order.payment_provider !== 'FLUTTERWAVE' ||
+      order.payment_status !== 'PENDING' ||
+      order.status === 'PAYMENT_FAILED' ||
+      order.reconciliation_status === 'PENDING_RECONCILIATION';
+
+    const paymentReference = shouldRotateReference
+      ? generatePaymentReference('FLUTTERWAVE')
+      : order.payment_reference;
+
+    const email = resolveGatewayCustomerEmail({
+      id: order.customer_id,
+      email: params.customerEmail || '',
+    });
+    const fetchImpl = params.fetchFn || fetch;
+    const timeoutMs = params.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
+
+    const markUssdFailure = async (errorCode: string, errorMessage: string) => {
+      const failIso = new Date().toISOString();
+      await withTransaction(async (tx) => {
+        await tx.execute(
+          `UPDATE orders
+           SET payment_status = 'FAILED',
+               payment_provider = 'FLUTTERWAVE',
+               payment_reference = $1,
+               updated_at = $2
+           WHERE id = $3`,
+          [paymentReference, failIso, order.id],
+        );
+        await tx.execute(
+          `UPDATE payments
+           SET status = 'FAILED',
+               provider = 'FLUTTERWAVE',
+               reference = $1,
+               payment_mode = 'LIVE',
+               reconciliation_status = 'NONE',
+               last_error_code = $2,
+               last_error_message = $3,
+               failed_at = $4,
+               updated_at = $4
+           WHERE order_id = $5`,
+          [paymentReference, errorCode.slice(0, 80), errorMessage.slice(0, 300), failIso, order.id],
+        );
+      });
+    };
+
+    if (cred.validFormat && cred.key) {
+      try {
+        const resp = await fetchWithTimeout(
+          fetchImpl,
+          'https://api.flutterwave.com/v3/charges?type=ussd',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cred.key}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              tx_ref: paymentReference,
+              account_bank: bank.code,
+              amount: Number((totalKobo / 100).toFixed(2)),
+              currency: 'NGN',
+              email,
+              phone_number: params.customerPhone,
+              fullname: params.customerName || 'Nitosi Customer',
+            }),
+          },
+          timeoutMs,
+        );
+
+        const parsed = await parseGatewayJsonResponse(resp, 'FLUTTERWAVE', params.requestId);
+        if (!parsed.ok) {
+          await markUssdFailure(
+            'PAYMENT_GATEWAY_INVALID_RESPONSE',
+            `Flutterwave USSD returned unreadable JSON (HTTP ${resp.status})`,
+          );
+          return {
+            provider: 'FLUTTERWAVE',
+            reference: paymentReference,
+            orderNumber: order.order_number,
+            amountKobo: totalKobo,
+            bankCode: bank.code,
+            bankLabel: bank.label,
+            mode: 'LIVE',
+            failed: true,
+            errorCode: 'PAYMENT_GATEWAY_INVALID_RESPONSE',
+            bankInstruction: 'Bank USSD service returned an unreadable response. Please retry or choose another bank.',
+          };
+        }
+
+        const json = parsed.data as {
+          status?: string;
+          message?: string;
           meta?: { authorization?: { note?: string } };
+          data?: {
+            payment_code?: string;
+            meta?: { authorization?: { note?: string } };
+          };
         };
-      };
 
-      const note =
-        json.meta?.authorization?.note ||
-        json.data?.meta?.authorization?.note ||
-        json.data?.payment_code ||
-        null;
+        const note =
+          json.meta?.authorization?.note ||
+          json.data?.meta?.authorization?.note ||
+          json.data?.payment_code ||
+          null;
 
-      if (resp.ok && json.status === 'success' && note) {
+        if (resp.ok && json.status === 'success' && typeof note === 'string' && note.trim().length > 0) {
+          const cleanNote = note.trim();
+          const nowIso = new Date().toISOString();
+          try {
+            await withTransaction(async (tx) => {
+              const lockedOrder = await tx.queryOne<{ payment_status: string }>(
+                'SELECT payment_status FROM orders WHERE id = $1 LIMIT 1 FOR UPDATE',
+                [order.id],
+              );
+              if (lockedOrder?.payment_status === 'PAID') {
+                throw new ConflictError('Order is already paid.');
+              }
+              await tx.execute(
+                `UPDATE orders
+                 SET payment_status = 'INITIALIZED',
+                     payment_provider = 'FLUTTERWAVE',
+                     payment_reference = $1,
+                     updated_at = $2
+                 WHERE id = $3`,
+                [paymentReference, nowIso, order.id],
+              );
+              await tx.execute(
+                `UPDATE payments
+                 SET status = 'INITIALIZED',
+                     provider = 'FLUTTERWAVE',
+                     reference = $1,
+                     payment_mode = 'LIVE',
+                     reconciliation_status = 'NONE',
+                     reconciliation_note = NULL,
+                     last_error_code = NULL,
+                     last_error_message = NULL,
+                     updated_at = $2
+                 WHERE order_id = $3`,
+                [paymentReference, nowIso, order.id],
+              );
+            });
+          } catch (err) {
+            if (err instanceof AppError) throw err;
+            await recordPaymentErrorDiagnosticBestEffort({
+              orderId: order.id,
+              errorCode: 'PAYMENT_STATE_PERSISTENCE_ERROR',
+              errorMessage: err instanceof Error ? err.message : 'Failed to persist USSD initialization state.',
+              pendingReconciliationNote: `Flutterwave USSD prompt (${paymentReference}) succeeded but persisting INITIALIZED state failed.`,
+            });
+            throw new AppError(
+              500,
+              'PAYMENT_STATE_PERSISTENCE_ERROR',
+              'USSD prompt could not be saved safely. Please check your order status before retrying.',
+            );
+          }
+
+          return {
+            provider: 'FLUTTERWAVE',
+            reference: paymentReference,
+            orderNumber: order.order_number,
+            amountKobo: totalKobo,
+            bankCode: bank.code,
+            bankLabel: bank.label,
+            mode: 'LIVE',
+            failed: false,
+            bankInstruction: cleanNote,
+          };
+        }
+
+        const rawMsg = typeof json.message === 'string' ? json.message.trim() : '';
+        const authFailed = isGatewayAuthFailure(resp.status, rawMsg);
+        const errorCode = !resp.ok || json.status !== 'success'
+          ? authFailed
+            ? 'PAYMENT_GATEWAY_AUTH_ERROR'
+            : 'PAYMENT_GATEWAY_ERROR'
+          : 'PAYMENT_GATEWAY_INVALID_RESPONSE';
+
+        emitStructuredLog('error', 'ussd_gateway_init_rejected', {
+          requestId: params.requestId,
+          orderId: order.id,
+          provider: 'FLUTTERWAVE',
+          prefixClassification: cred.prefixClassification,
+          httpStatus: resp.status,
+          errorCategory: errorCode,
+          gatewayMessage: rawMsg || null,
+        });
+
+        await markUssdFailure(errorCode, rawMsg || `Flutterwave USSD HTTP ${resp.status}`);
+
         return {
           provider: 'FLUTTERWAVE',
           reference: paymentReference,
@@ -490,75 +1092,109 @@ export async function initializeUssdBankCharge(params: {
           bankCode: bank.code,
           bankLabel: bank.label,
           mode: 'LIVE',
-          failed: false,
-          bankInstruction: note,
+          failed: true,
+          errorCode,
+          bankInstruction: rawMsg || 'Bank USSD prompt failed. Please try another bank.',
+        };
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+
+        if (err instanceof GatewayTimeoutError) {
+          emitStructuredLog('error', 'ussd_gateway_timeout', {
+            requestId: params.requestId,
+            orderId: order.id,
+            provider: 'FLUTTERWAVE',
+            reference: paymentReference,
+          });
+          await recordPaymentErrorDiagnosticBestEffort({
+            orderId: order.id,
+            errorCode: 'PAYMENT_GATEWAY_TIMEOUT',
+            errorMessage: err.message,
+            pendingReconciliationNote: `Attempted Flutterwave USSD charge (${paymentReference}) timed out.`,
+          });
+          return {
+            provider: 'FLUTTERWAVE',
+            reference: paymentReference,
+            orderNumber: order.order_number,
+            amountKobo: totalKobo,
+            bankCode: bank.code,
+            bankLabel: bank.label,
+            mode: 'LIVE',
+            failed: true,
+            errorCode: 'PAYMENT_GATEWAY_TIMEOUT',
+            bankInstruction: 'Bank USSD request timed out. Your order is saved; retry anytime via Check an order.',
+          };
+        }
+
+        emitStructuredLog('error', 'ussd_gateway_network_error', {
+          requestId: params.requestId,
+          orderId: order.id,
+          provider: 'FLUTTERWAVE',
+          message: err instanceof Error ? err.message : String(err),
+        });
+        await markUssdFailure(
+          'PAYMENT_GATEWAY_NETWORK_ERROR',
+          err instanceof Error ? err.message : 'Network error',
+        );
+
+        return {
+          provider: 'FLUTTERWAVE',
+          reference: paymentReference,
+          orderNumber: order.order_number,
+          amountKobo: totalKobo,
+          bankCode: bank.code,
+          bankLabel: bank.label,
+          mode: 'LIVE',
+          failed: true,
+          errorCode: 'PAYMENT_GATEWAY_NETWORK_ERROR',
+          bankInstruction: 'Bank USSD service unreachable. Your order is saved; retry anytime via Check an order.',
         };
       }
-
-      const failIso = new Date().toISOString();
-      await db.execute("UPDATE orders SET payment_status = 'FAILED', updated_at = $1 WHERE id = $2", [
-        failIso,
-        order.id,
-      ]);
-      await db.execute("UPDATE payments SET status = 'FAILED', updated_at = $1 WHERE order_id = $2", [
-        failIso,
-        order.id,
-      ]);
-
-      return {
-        provider: 'FLUTTERWAVE',
-        reference: paymentReference,
-        orderNumber: order.order_number,
-        amountKobo: totalKobo,
-        bankCode: bank.code,
-        bankLabel: bank.label,
-        mode: 'LIVE',
-        failed: true,
-        bankInstruction: json.message || 'Bank USSD prompt failed. Please try another bank.',
-      };
-    } catch {
-      const failIso = new Date().toISOString();
-      await db.execute("UPDATE orders SET payment_status = 'FAILED', updated_at = $1 WHERE id = $2", [
-        failIso,
-        order.id,
-      ]);
-      await db.execute("UPDATE payments SET status = 'FAILED', updated_at = $1 WHERE order_id = $2", [
-        failIso,
-        order.id,
-      ]);
-
-      return {
-        provider: 'FLUTTERWAVE',
-        reference: paymentReference,
-        orderNumber: order.order_number,
-        amountKobo: totalKobo,
-        bankCode: bank.code,
-        bankLabel: bank.label,
-        mode: 'LIVE',
-        failed: true,
-        bankInstruction: 'Bank USSD service unreachable. Your order is saved; retry anytime via Check an order.',
-      };
     }
-  }
 
-  const sandboxSig = crypto
-    .createHmac('sha256', getWebhookSecret('FLUTTERWAVE'))
-    .update(`${paymentReference}:${totalKobo}`)
-    .digest('hex');
+    // Explicit SANDBOX mode only (test / explicit non-production SANDBOX configuration)
+    const nowIso = new Date().toISOString();
+    await withTransaction(async (tx) => {
+      await tx.execute(
+        `UPDATE orders
+         SET payment_status = 'INITIALIZED',
+             payment_provider = 'FLUTTERWAVE',
+             payment_reference = $1,
+             updated_at = $2
+         WHERE id = $3`,
+        [paymentReference, nowIso, order.id],
+      );
+      await tx.execute(
+        `UPDATE payments
+         SET status = 'INITIALIZED',
+             provider = 'FLUTTERWAVE',
+             reference = $1,
+             payment_mode = 'SANDBOX',
+             reconciliation_status = 'NONE',
+             reconciliation_note = NULL,
+             last_error_code = NULL,
+             last_error_message = NULL,
+             updated_at = $2
+         WHERE order_id = $3`,
+        [paymentReference, nowIso, order.id],
+      );
+    });
 
-  const nairaTotal = `N${Math.round(totalKobo / 100).toLocaleString('en-NG')}`;
-  return {
-    provider: 'FLUTTERWAVE',
-    reference: paymentReference,
-    orderNumber: order.order_number,
-    amountKobo: totalKobo,
-    bankCode: bank.code,
-    bankLabel: bank.label,
-    mode: 'SANDBOX',
-    failed: false,
-    bankInstruction: `SANDBOX TEST: Dial ${bank.dialHint} or confirm ${paymentReference} (${nairaTotal})`,
-    sandboxVerificationToken: sandboxSig,
-  };
+    const sandboxSig = signSandboxWebhookPayload('FLUTTERWAVE', paymentReference, totalKobo);
+    const nairaTotal = `N${Math.round(totalKobo / 100).toLocaleString('en-NG')}`;
+    return {
+      provider: 'FLUTTERWAVE',
+      reference: paymentReference,
+      orderNumber: order.order_number,
+      amountKobo: totalKobo,
+      bankCode: bank.code,
+      bankLabel: bank.label,
+      mode: 'SANDBOX',
+      failed: false,
+      bankInstruction: `SANDBOX TEST: Dial ${bank.dialHint} or confirm ${paymentReference} (${nairaTotal})`,
+      sandboxVerificationToken: sandboxSig,
+    };
+  });
 }
 
 async function recordVerifiedPaymentOutcome(params: {
@@ -566,9 +1202,12 @@ async function recordVerifiedPaymentOutcome(params: {
   eventId: string;
   reference: string;
   amountKobo: number;
+  currency?: string;
   gatewayTransactionId: string;
   status: 'successful' | 'failed';
-  verificationSource: 'WEBHOOK' | 'GATEWAY_VERIFY';
+  verificationSource: 'WEBHOOK' | 'GATEWAY_VERIFY' | 'SANDBOX_COMPLETE';
+  expectedMode?: 'LIVE' | 'SANDBOX';
+  expectedCustomerId?: string;
   requestId?: string;
 }): Promise<{
   idempotentDuplicate: boolean;
@@ -577,6 +1216,13 @@ async function recordVerifiedPaymentOutcome(params: {
   orderStatus: string;
   paymentStatus: string;
 }> {
+  if (params.currency && params.currency.trim().toUpperCase() !== 'NGN') {
+    throw new ConflictError(`Unsupported payment currency (${params.currency.trim()}). Expected NGN.`);
+  }
+  if (!params.gatewayTransactionId || params.gatewayTransactionId.trim().length < 2) {
+    throw new ConflictError('Missing valid gateway transaction identifier.');
+  }
+
   const outcome = await withTransaction(async (tx) => {
     const duplicate = await tx.queryOne<{ id: string }>(
       'SELECT id FROM payment_webhook_events WHERE event_id = $1 LIMIT 1',
@@ -590,19 +1236,76 @@ async function recordVerifiedPaymentOutcome(params: {
       total_kobo: number;
       status: string;
       payment_status: string;
+      payment_provider: 'FLUTTERWAVE' | 'PAYSTACK';
+      payment_reference: string;
       organisation_id: string;
       business_name: string;
     }>(
-      `SELECT o.id, o.order_number, o.customer_id, o.total_kobo, o.status, o.payment_status, b.organisation_id, b.name AS business_name
+      `SELECT o.id, o.order_number, o.customer_id, o.total_kobo, o.status, o.payment_status,
+              o.payment_provider, o.payment_reference, b.organisation_id, b.name AS business_name
        FROM orders o
        JOIN businesses b ON b.id = o.business_id
-       WHERE o.payment_reference = $1 LIMIT 1`,
+       WHERE o.payment_reference = $1
+       LIMIT 1
+       FOR UPDATE OF o`,
       [params.reference],
     );
 
     if (!order) throw new NotFoundError('Referenced order not found.');
+    if (params.expectedCustomerId && order.customer_id !== params.expectedCustomerId) {
+      throw new ForbiddenError('Cannot verify or complete payment for another customer.');
+    }
 
-    if (duplicate || (params.status === 'successful' && order.payment_status === 'PAID')) {
+    const paymentRow = await tx.queryOne<{
+      id: string;
+      provider: 'FLUTTERWAVE' | 'PAYSTACK';
+      reference: string;
+      amount_kobo: number;
+      currency: string;
+      status: string;
+      payment_mode: 'LIVE' | 'SANDBOX';
+    }>(
+      `SELECT id, provider, reference, amount_kobo, currency, status, payment_mode
+       FROM payments
+       WHERE order_id = $1
+       LIMIT 1
+       FOR UPDATE`,
+      [order.id],
+    );
+
+    if (!paymentRow) {
+      throw new ConflictError('Payment record missing for order.');
+    }
+
+    // Order and payment records must agree strictly on provider, reference, and amount
+    if (
+      order.payment_provider !== paymentRow.provider ||
+      order.payment_reference !== paymentRow.reference ||
+      toInt(paymentRow.amount_kobo) !== toInt(order.total_kobo)
+    ) {
+      throw new ConflictError('Order and payment records are out of sync. Manual reconciliation required.');
+    }
+
+    if (params.provider !== order.payment_provider || params.provider !== paymentRow.provider) {
+      throw new ConflictError(
+        `Payment provider mismatch: expected ${order.payment_provider}, received ${params.provider}.`,
+      );
+    }
+
+    if (params.expectedMode && paymentRow.payment_mode !== params.expectedMode) {
+      throw new ForbiddenError(
+        `Payment mode mismatch: ${paymentRow.payment_mode} payments cannot be settled via ${params.expectedMode} path.`,
+      );
+    }
+
+    // Duplicate eventId or already-settled (PAID / REFUNDED) order must never re-run or downgrade
+    if (
+      duplicate ||
+      order.payment_status === 'PAID' ||
+      order.payment_status === 'REFUNDED' ||
+      paymentRow.status === 'PAID' ||
+      paymentRow.status === 'REFUNDED'
+    ) {
       return {
         idempotentDuplicate: true,
         orderStatus: order.status,
@@ -613,6 +1316,10 @@ async function recordVerifiedPaymentOutcome(params: {
     }
 
     const totalKobo = toInt(order.total_kobo);
+    if (params.status === 'successful' && params.amountKobo !== totalKobo) {
+      throw new ConflictError('Payment amount does not match server-calculated order total.');
+    }
+
     const nowIso = new Date().toISOString();
     await tx.execute(
       `INSERT INTO payment_webhook_events (id, provider, event_id, reference, payload_json, verified, processed_at)
@@ -625,6 +1332,7 @@ async function recordVerifiedPaymentOutcome(params: {
         JSON.stringify({
           reference: params.reference,
           amountKobo: params.amountKobo,
+          currency: (params.currency || 'NGN').toUpperCase(),
           status: params.status,
           source: params.verificationSource,
         }),
@@ -632,14 +1340,18 @@ async function recordVerifiedPaymentOutcome(params: {
       ],
     );
 
-    if (params.status === 'successful' && params.amountKobo < totalKobo) {
-      throw new ConflictError('Payment amount does not match server-calculated order total.');
-    }
-
     if (params.status === 'successful') {
       await tx.execute(
-        "UPDATE payments SET status = 'PAID', gateway_transaction_id = $1, updated_at = $2 WHERE order_id = $3",
-        [params.gatewayTransactionId, nowIso, order.id],
+        `UPDATE payments
+         SET status = 'PAID',
+             gateway_transaction_id = $1,
+             paid_at = $2,
+             reconciliation_status = 'RECONCILED',
+             last_error_code = NULL,
+             last_error_message = NULL,
+             updated_at = $2
+         WHERE order_id = $3`,
+        [params.gatewayTransactionId.trim(), nowIso, order.id],
       );
       await tx.execute("UPDATE orders SET payment_status = 'PAID', updated_at = $1 WHERE id = $2", [
         nowIso,
@@ -651,8 +1363,8 @@ async function recordVerifiedPaymentOutcome(params: {
           crypto.randomUUID(),
           order.id,
           order.status,
-          `Payment verified via ${params.provider} (${params.gatewayTransactionId}).`,
-          'Payment Gateway',
+          `Payment verified via ${params.provider} (${params.gatewayTransactionId.trim()}).`,
+          params.verificationSource === 'SANDBOX_COMPLETE' ? 'Sandbox Payment Gateway' : 'Payment Gateway',
           nowIso,
         ],
       );
@@ -671,7 +1383,17 @@ async function recordVerifiedPaymentOutcome(params: {
       };
     }
 
-    await tx.execute("UPDATE payments SET status = 'FAILED', updated_at = $1 WHERE order_id = $2", [nowIso, order.id]);
+    await tx.execute(
+      `UPDATE payments
+       SET status = 'FAILED',
+           gateway_transaction_id = COALESCE(NULLIF($1, ''), gateway_transaction_id),
+           failed_at = $2,
+           last_error_code = 'PAYMENT_FAILED',
+           last_error_message = 'Gateway reported payment failed.',
+           updated_at = $2
+       WHERE order_id = $3`,
+      [params.gatewayTransactionId.trim(), nowIso, order.id],
+    );
     await tx.execute(
       "UPDATE orders SET payment_status = 'FAILED', status = 'PAYMENT_FAILED', updated_at = $1 WHERE id = $2",
       [nowIso, order.id],
@@ -703,6 +1425,7 @@ async function recordVerifiedPaymentOutcome(params: {
 
     await trackAnalyticsEvent('payment_verified', 'CUSTOMER', {
       provider: params.provider,
+      mode: params.expectedMode || 'LIVE',
       amountKobo: toInt(outcome.order.total_kobo),
     });
 
@@ -714,7 +1437,7 @@ async function recordVerifiedPaymentOutcome(params: {
       entityId: outcome.order.id,
       requestId: params.requestId,
       details: `Payment confirmed via ${params.provider} (${params.verificationSource}) for ${outcome.order.order_number}`,
-      metadata: { provider: params.provider, reference: params.reference },
+      metadata: { provider: params.provider, reference: params.reference, source: params.verificationSource },
     });
   }
 
@@ -732,6 +1455,7 @@ export async function verifyAndProcessPaymentWebhook(params: {
   eventId: string;
   reference: string;
   amountKobo: number;
+  currency?: string;
   gatewayTransactionId: string;
   status: 'successful' | 'failed';
   signatureHeader?: string;
@@ -739,36 +1463,54 @@ export async function verifyAndProcessPaymentWebhook(params: {
   requestId?: string;
 }): Promise<{ idempotentDuplicate: boolean; orderStatus: string; paymentStatus: string }> {
   const sig = params.signatureHeader?.trim() || '';
-  const flwWebhookSecret = process.env.FLW_WEBHOOK_HASH?.trim() || '';
-  const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
 
-  const isLiveFlwMatch =
-    params.provider === 'FLUTTERWAVE' &&
-    Boolean(flwWebhookSecret) &&
-    timingSafeHexOrStringEqual(sig, flwWebhookSecret);
+  if (params.provider === 'FLUTTERWAVE') {
+    const flwWebhookSecret = sanitizeGatewaySecret(process.env.FLW_WEBHOOK_HASH);
+    if (!flwWebhookSecret) {
+      emitStructuredLog('error', 'webhook_secret_missing', {
+        requestId: params.requestId,
+        provider: 'FLUTTERWAVE',
+      });
+      throw new ServiceUnavailableError(
+        'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        'Flutterwave webhook verification is not configured on the server.',
+      );
+    }
+    if (!sig || !timingSafeHexOrStringEqual(sig, flwWebhookSecret)) {
+      throw new UnauthorizedError('Invalid payment webhook signature.');
+    }
+  } else {
+    const paystackCred = inspectGatewayCredential('PAYSTACK');
+    if (!paystackCred.configured) {
+      emitStructuredLog('error', 'webhook_secret_missing', {
+        requestId: params.requestId,
+        provider: 'PAYSTACK',
+      });
+      throw new ServiceUnavailableError(
+        'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        'Paystack webhook verification is not configured on the server.',
+      );
+    }
+    if (!paystackCred.validFormat || !paystackCred.key) {
+      emitStructuredLog('error', 'webhook_secret_invalid', {
+        requestId: params.requestId,
+        provider: 'PAYSTACK',
+        issue: paystackCred.issue,
+        prefixClassification: paystackCred.prefixClassification,
+      });
+      throw new UnauthorizedError('Invalid payment webhook signature.');
+    }
+    if (!params.rawBody || params.rawBody.length === 0) {
+      throw new UnauthorizedError('Missing raw webhook request body for signature verification.');
+    }
+    const expectedHmac = crypto
+      .createHmac('sha512', paystackCred.key)
+      .update(params.rawBody)
+      .digest('hex');
 
-  const isLivePaystackMatch =
-    params.provider === 'PAYSTACK' &&
-    Boolean(paystackSecret) &&
-    Boolean(params.rawBody) &&
-    timingSafeHexOrStringEqual(
-      sig,
-      crypto.createHmac('sha512', paystackSecret).update(params.rawBody!).digest('hex'),
-    );
-
-  const sandboxAllowed =
-    canUseSandboxPaymentFallback() ||
-    (params.provider === 'FLUTTERWAVE' ? !flwWebhookSecret : !paystackSecret);
-
-  const expectedSandboxHmac = crypto
-    .createHmac('sha256', getWebhookSecret(params.provider))
-    .update(`${params.reference}:${params.amountKobo}`)
-    .digest('hex');
-
-  const isSandboxMatch = sandboxAllowed && timingSafeHexOrStringEqual(sig, expectedSandboxHmac);
-
-  if (!isLiveFlwMatch && !isLivePaystackMatch && !isSandboxMatch) {
-    throw new UnauthorizedError('Invalid payment webhook signature.');
+    if (!sig || !timingSafeHexOrStringEqual(sig.toLowerCase(), expectedHmac.toLowerCase())) {
+      throw new UnauthorizedError('Invalid payment webhook signature.');
+    }
   }
 
   const outcome = await recordVerifiedPaymentOutcome({
@@ -776,9 +1518,53 @@ export async function verifyAndProcessPaymentWebhook(params: {
     eventId: params.eventId,
     reference: params.reference,
     amountKobo: params.amountKobo,
+    currency: params.currency,
     gatewayTransactionId: params.gatewayTransactionId,
     status: params.status,
     verificationSource: 'WEBHOOK',
+    expectedMode: 'LIVE',
+    requestId: params.requestId,
+  });
+
+  return {
+    idempotentDuplicate: outcome.idempotentDuplicate,
+    orderStatus: outcome.orderStatus,
+    paymentStatus: outcome.paymentStatus,
+  };
+}
+
+export async function completeSandboxPayment(params: {
+  provider: 'FLUTTERWAVE' | 'PAYSTACK';
+  eventId: string;
+  reference: string;
+  amountKobo: number;
+  gatewayTransactionId: string;
+  status: 'successful' | 'failed';
+  sandboxSignatureHeader?: string;
+  actor?: AuthUser;
+  requestId?: string;
+}): Promise<{ idempotentDuplicate: boolean; orderStatus: string; paymentStatus: string }> {
+  if (!canUseSandboxPaymentFallback()) {
+    throw new ForbiddenError('Sandbox payment completion is disabled in this environment.');
+  }
+
+  const sig = params.sandboxSignatureHeader?.trim() || '';
+  const expectedSig = signSandboxWebhookPayload(params.provider, params.reference, params.amountKobo);
+  if (!sig || !timingSafeHexOrStringEqual(sig, expectedSig)) {
+    throw new UnauthorizedError('Invalid sandbox payment signature.');
+  }
+
+  const outcome = await recordVerifiedPaymentOutcome({
+    provider: params.provider,
+    eventId: params.eventId,
+    reference: params.reference,
+    amountKobo: params.amountKobo,
+    currency: 'NGN',
+    gatewayTransactionId: params.gatewayTransactionId,
+    status: params.status,
+    verificationSource: 'SANDBOX_COMPLETE',
+    expectedMode: 'SANDBOX',
+    expectedCustomerId: params.actor && params.actor.role !== 'ADMIN' ? params.actor.id : undefined,
     requestId: params.requestId,
   });
 
@@ -799,7 +1585,7 @@ export async function verifyOrderPaymentWithGateway(
     gatewayStatus?: string;
   },
   requestId?: string,
-  options?: { fetchFn?: typeof fetch },
+  options?: { fetchFn?: typeof fetch; timeoutMs?: number },
 ): Promise<PaymentVerificationResult> {
   const cleanRef = input.reference.trim();
   const db = getDb();
@@ -832,6 +1618,11 @@ export async function verifyOrderPaymentWithGateway(
   }
 
   const provider = input.provider || order.payment_provider;
+  if (provider !== order.payment_provider) {
+    throw new ConflictError(
+      `Payment verification provider mismatch: order uses ${order.payment_provider}, requested ${provider}.`,
+    );
+  }
 
   if (order.payment_status === 'PAID') {
     return {
@@ -846,13 +1637,21 @@ export async function verifyOrderPaymentWithGateway(
   }
 
   const fetchImpl = options?.fetchFn || fetch;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
 
   if (provider === 'PAYSTACK') {
-    const paystackKey = process.env.PAYSTACK_SECRET_KEY?.trim();
-    if (!paystackKey) {
+    const paystackCred = inspectGatewayCredential('PAYSTACK');
+    if (!paystackCred.configured) {
       throw new ServiceUnavailableError(
         'PAYMENT_GATEWAY_NOT_CONFIGURED',
         'Paystack verification is not configured on the server. Set PAYSTACK_SECRET_KEY.',
+      );
+    }
+    if (!paystackCred.validFormat || !paystackCred.key) {
+      throw new AppError(
+        502,
+        'PAYMENT_GATEWAY_AUTH_ERROR',
+        getInvalidCredentialUserMessage('PAYSTACK', paystackCred.issue),
       );
     }
 
@@ -868,24 +1667,39 @@ export async function verifyOrderPaymentWithGateway(
       };
     };
     try {
-      const resp = await fetchImpl(
+      const resp = await fetchWithTimeout(
+        fetchImpl,
         `https://api.paystack.co/transaction/verify/${encodeURIComponent(order.payment_reference)}`,
         {
           method: 'GET',
-          headers: { Authorization: `Bearer ${paystackKey}` },
+          headers: { Authorization: `Bearer ${paystackCred.key}` },
         },
+        timeoutMs,
       );
-      json = (await resp.json().catch(() => ({}))) as typeof json;
-      if (!resp.ok || !json.status || !json.data) {
+      const parsed = await parseGatewayJsonResponse(resp, 'PAYSTACK', requestId);
+      if (!parsed.ok) {
         throw new AppError(
           502,
-          'PAYMENT_GATEWAY_ERROR',
-          json.message || 'Could not verify transaction with Paystack.',
+          'PAYMENT_GATEWAY_INVALID_RESPONSE',
+          'Paystack returned a malformed response during verification.',
+        );
+      }
+      json = parsed.data as typeof json;
+      if (!resp.ok || !json.status || !json.data) {
+        const msg = json.message || '';
+        const authErr = isGatewayAuthFailure(resp.status, msg);
+        throw new AppError(
+          502,
+          authErr ? 'PAYMENT_GATEWAY_AUTH_ERROR' : 'PAYMENT_GATEWAY_ERROR',
+          msg || 'Could not verify transaction with Paystack.',
         );
       }
     } catch (err) {
       if (err instanceof AppError) throw err;
-      throw new AppError(502, 'PAYMENT_GATEWAY_ERROR', 'Unable to reach Paystack verification endpoint.');
+      if (err instanceof GatewayTimeoutError) {
+        throw new AppError(504, 'PAYMENT_GATEWAY_TIMEOUT', 'Paystack verification timed out. Please try again.');
+      }
+      throw new AppError(502, 'PAYMENT_GATEWAY_NETWORK_ERROR', 'Unable to reach Paystack verification endpoint.');
     }
 
     if (json.data.reference && json.data.reference !== order.payment_reference) {
@@ -902,9 +1716,11 @@ export async function verifyOrderPaymentWithGateway(
         eventId: `verify:PAYSTACK:${order.payment_reference}:${json.data.id ?? 'ok'}`,
         reference: order.payment_reference,
         amountKobo: toInt(json.data.amount),
+        currency: json.data.currency,
         gatewayTransactionId: String(json.data.id || order.payment_reference),
         status: 'successful',
         verificationSource: 'GATEWAY_VERIFY',
+        expectedMode: 'LIVE',
         requestId,
       });
       return {
@@ -924,9 +1740,11 @@ export async function verifyOrderPaymentWithGateway(
         eventId: `verify:PAYSTACK:${order.payment_reference}:failed:${json.data.id ?? '0'}`,
         reference: order.payment_reference,
         amountKobo: toInt(json.data.amount),
+        currency: json.data.currency,
         gatewayTransactionId: String(json.data.id || order.payment_reference),
         status: 'failed',
         verificationSource: 'GATEWAY_VERIFY',
+        expectedMode: 'LIVE',
         requestId,
       });
       return {
@@ -954,11 +1772,18 @@ export async function verifyOrderPaymentWithGateway(
   }
 
   // FLUTTERWAVE
-  const flwKey = process.env.FLW_SECRET_KEY?.trim();
-  if (!flwKey) {
+  const flwCred = inspectGatewayCredential('FLUTTERWAVE');
+  if (!flwCred.configured) {
     throw new ServiceUnavailableError(
       'PAYMENT_GATEWAY_NOT_CONFIGURED',
       'Flutterwave verification is not configured on the server. Set FLW_SECRET_KEY.',
+    );
+  }
+  if (!flwCred.validFormat || !flwCred.key) {
+    throw new AppError(
+      502,
+      'PAYMENT_GATEWAY_AUTH_ERROR',
+      getInvalidCredentialUserMessage('FLUTTERWAVE', flwCred.issue),
     );
   }
 
@@ -994,21 +1819,39 @@ export async function verifyOrderPaymentWithGateway(
     };
   };
   try {
-    const resp = await fetchImpl(verifyUrl, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${flwKey}` },
-    });
-    flwJson = (await resp.json().catch(() => ({}))) as typeof flwJson;
-    if (!resp.ok || flwJson.status !== 'success' || !flwJson.data) {
+    const resp = await fetchWithTimeout(
+      fetchImpl,
+      verifyUrl,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${flwCred.key}` },
+      },
+      timeoutMs,
+    );
+    const parsed = await parseGatewayJsonResponse(resp, 'FLUTTERWAVE', requestId);
+    if (!parsed.ok) {
       throw new AppError(
         502,
-        'PAYMENT_GATEWAY_ERROR',
-        flwJson.message || 'Could not verify transaction with Flutterwave.',
+        'PAYMENT_GATEWAY_INVALID_RESPONSE',
+        'Flutterwave returned a malformed response during verification.',
+      );
+    }
+    flwJson = parsed.data as typeof flwJson;
+    if (!resp.ok || flwJson.status !== 'success' || !flwJson.data) {
+      const msg = flwJson.message || '';
+      const authErr = isGatewayAuthFailure(resp.status, msg);
+      throw new AppError(
+        502,
+        authErr ? 'PAYMENT_GATEWAY_AUTH_ERROR' : 'PAYMENT_GATEWAY_ERROR',
+        msg || 'Could not verify transaction with Flutterwave.',
       );
     }
   } catch (err) {
     if (err instanceof AppError) throw err;
-    throw new AppError(502, 'PAYMENT_GATEWAY_ERROR', 'Unable to reach Flutterwave verification endpoint.');
+    if (err instanceof GatewayTimeoutError) {
+      throw new AppError(504, 'PAYMENT_GATEWAY_TIMEOUT', 'Flutterwave verification timed out. Please try again.');
+    }
+    throw new AppError(502, 'PAYMENT_GATEWAY_NETWORK_ERROR', 'Unable to reach Flutterwave verification endpoint.');
   }
 
   if (flwJson.data.tx_ref && flwJson.data.tx_ref !== order.payment_reference) {
@@ -1028,9 +1871,11 @@ export async function verifyOrderPaymentWithGateway(
       eventId: `verify:FLUTTERWAVE:${order.payment_reference}:${flwJson.data.id ?? 'ok'}`,
       reference: order.payment_reference,
       amountKobo: paidKobo,
+      currency: flwJson.data.currency,
       gatewayTransactionId: String(flwJson.data.id || order.payment_reference),
       status: 'successful',
       verificationSource: 'GATEWAY_VERIFY',
+      expectedMode: 'LIVE',
       requestId,
     });
     return {
@@ -1050,9 +1895,11 @@ export async function verifyOrderPaymentWithGateway(
       eventId: `verify:FLUTTERWAVE:${order.payment_reference}:failed:${flwJson.data.id ?? '0'}`,
       reference: order.payment_reference,
       amountKobo: paidKobo,
+      currency: flwJson.data.currency,
       gatewayTransactionId: String(flwJson.data.id || order.payment_reference),
       status: 'failed',
       verificationSource: 'GATEWAY_VERIFY',
+      expectedMode: 'LIVE',
       requestId,
     });
     return {
@@ -1079,6 +1926,249 @@ export async function verifyOrderPaymentWithGateway(
   };
 }
 
+export async function findInconsistentPaymentRecords(): Promise<PaymentInconsistencyReport> {
+  const db = getDb();
+
+  const [
+    initMismatchRes,
+    pendingReconcileRes,
+    providerRefRes,
+    amountRes,
+    paidAuditRes,
+    paidParityRes,
+    dupWebhookRes,
+  ] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `SELECT o.id AS order_id, o.order_number, o.payment_status AS order_payment_status,
+              p.status AS payment_status, o.payment_provider AS provider, o.payment_reference AS reference
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE (o.payment_status = 'INITIALIZED' AND (p.id IS NULL OR p.status <> 'INITIALIZED'))
+          OR (p.status = 'INITIALIZED' AND o.payment_status <> 'INITIALIZED')`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT o.id AS order_id, o.order_number, p.provider, p.reference,
+              p.reconciliation_note, p.last_error_code
+       FROM payments p
+       JOIN orders o ON o.id = p.order_id
+       WHERE p.reconciliation_status = 'PENDING_RECONCILIATION'
+       ORDER BY p.updated_at DESC`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT o.id AS order_id, o.order_number, o.payment_provider AS order_provider,
+              p.provider AS payment_provider, o.payment_reference AS order_reference,
+              p.reference AS payment_reference
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE p.id IS NULL
+          OR o.payment_provider <> p.provider
+          OR o.payment_reference <> p.reference`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT o.id AS order_id, o.order_number, o.total_kobo AS order_total_kobo,
+              p.amount_kobo AS payment_amount_kobo
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE p.id IS NULL OR o.total_kobo <> p.amount_kobo`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT o.id AS order_id, o.order_number, o.payment_status AS order_payment_status,
+              p.status AS payment_status, p.payment_mode, p.gateway_transaction_id,
+              COALESCE(ev.verified_count, 0)::int AS verified_events
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       LEFT JOIN (
+         SELECT reference, COUNT(*) AS verified_count
+         FROM payment_webhook_events
+         WHERE verified = TRUE
+         GROUP BY reference
+       ) ev ON ev.reference = o.payment_reference
+       WHERE (o.payment_status = 'PAID' OR p.status = 'PAID')
+         AND (p.gateway_transaction_id IS NULL OR p.gateway_transaction_id = '' OR COALESCE(ev.verified_count, 0) = 0)`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT o.id AS order_id, o.order_number, o.payment_status AS order_payment_status,
+              p.status AS payment_status
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE (o.payment_status = 'PAID' AND (p.status IS NULL OR p.status <> 'PAID'))
+          OR (p.status = 'PAID' AND o.payment_status <> 'PAID')`,
+    ),
+    db.query<Record<string, unknown>>(
+      `SELECT reference, COUNT(*)::int AS event_count
+       FROM payment_webhook_events
+       GROUP BY reference
+       HAVING COUNT(*) > 1`,
+    ),
+  ]);
+
+  return {
+    checkedAt: new Date().toISOString(),
+    initializedOrdersWithoutInitializedPayment: initMismatchRes.rows.map((r) => ({
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      orderPaymentStatus: String(r.order_payment_status),
+      paymentStatus: r.payment_status ? String(r.payment_status) : null,
+      provider: String(r.provider),
+      reference: String(r.reference),
+    })),
+    pendingReconciliationPayments: pendingReconcileRes.rows.map((r) => ({
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      provider: String(r.provider),
+      reference: String(r.reference),
+      reconciliationNote: r.reconciliation_note ? String(r.reconciliation_note) : null,
+      lastErrorCode: r.last_error_code ? String(r.last_error_code) : null,
+    })),
+    providerOrReferenceMismatches: providerRefRes.rows.map((r) => ({
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      orderProvider: String(r.order_provider),
+      paymentProvider: r.payment_provider ? String(r.payment_provider) : null,
+      orderReference: String(r.order_reference),
+      paymentReference: r.payment_reference ? String(r.payment_reference) : null,
+    })),
+    amountMismatches: amountRes.rows.map((r) => ({
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      orderTotalKobo: toInt(r.order_total_kobo),
+      paymentAmountKobo: r.payment_amount_kobo !== null && r.payment_amount_kobo !== undefined ? toInt(r.payment_amount_kobo) : null,
+    })),
+    paidWithoutVerifiedGatewayRecord: paidAuditRes.rows.map((r) => ({
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      orderPaymentStatus: String(r.order_payment_status),
+      paymentStatus: r.payment_status ? String(r.payment_status) : null,
+      paymentMode: r.payment_mode ? String(r.payment_mode) : null,
+      gatewayTransactionId: r.gateway_transaction_id ? String(r.gateway_transaction_id) : null,
+      verifiedWebhookEventsCount: toInt(r.verified_events),
+    })),
+    paidParityMismatches: paidParityRes.rows.map((r) => ({
+      orderId: String(r.order_id),
+      orderNumber: String(r.order_number),
+      orderPaymentStatus: String(r.order_payment_status),
+      paymentStatus: r.payment_status ? String(r.payment_status) : null,
+    })),
+    duplicateReferenceWebhookEvents: dupWebhookRes.rows.map((r) => ({
+      reference: String(r.reference),
+      eventCount: toInt(r.event_count),
+    })),
+  };
+}
+
+export async function reconcilePendingPayments(
+  actor: AuthUser,
+  options?: {
+    limit?: number;
+    requestId?: string;
+    fetchFn?: typeof fetch;
+    timeoutMs?: number;
+  },
+): Promise<PaymentReconciliationSummary> {
+  const db = getDb();
+  const limit = Math.max(1, Math.min(options?.limit ?? 20, 100));
+
+  const candidatesRes = await db.query<{
+    order_id: string;
+    order_number: string;
+    provider: 'FLUTTERWAVE' | 'PAYSTACK';
+    reference: string;
+    reconciliation_status: string;
+  }>(
+    `SELECT o.id AS order_id, o.order_number, o.payment_provider AS provider,
+            o.payment_reference AS reference, p.reconciliation_status
+     FROM orders o
+     JOIN payments p ON p.order_id = o.id
+     WHERE p.payment_mode = 'LIVE'
+       AND o.payment_status IN ('PENDING', 'INITIALIZED')
+       AND (p.reconciliation_status = 'PENDING_RECONCILIATION' OR o.payment_status = 'INITIALIZED')
+     ORDER BY o.updated_at ASC
+     LIMIT $1`,
+    [limit],
+  );
+
+  const results: PaymentReconciliationItemResult[] = [];
+  let settledCount = 0;
+  let failedCount = 0;
+  let unresolvedCount = 0;
+
+  for (const candidate of candidatesRes.rows) {
+    try {
+      const verified = await verifyOrderPaymentWithGateway(
+        actor,
+        {
+          reference: candidate.reference,
+          orderId: candidate.order_id,
+          provider: candidate.provider,
+        },
+        options?.requestId,
+        { fetchFn: options?.fetchFn, timeoutMs: options?.timeoutMs },
+      );
+
+      if (verified.paymentStatus === 'PAID') {
+        settledCount++;
+        results.push({
+          orderId: candidate.order_id,
+          orderNumber: candidate.order_number,
+          provider: candidate.provider,
+          reference: candidate.reference,
+          outcome: 'SETTLED',
+          detail: 'Gateway confirmed successful settlement; order marked PAID.',
+        });
+      } else if (verified.paymentStatus === 'FAILED') {
+        failedCount++;
+        await db.execute(
+          "UPDATE payments SET reconciliation_status = 'RECONCILED', reconciliation_note = 'Gateway confirmed payment failed.', updated_at = $1 WHERE order_id = $2",
+          [new Date().toISOString(), candidate.order_id],
+        );
+        results.push({
+          orderId: candidate.order_id,
+          orderNumber: candidate.order_number,
+          provider: candidate.provider,
+          reference: candidate.reference,
+          outcome: 'MARKED_FAILED',
+          detail: 'Gateway confirmed transaction failed.',
+        });
+      } else {
+        unresolvedCount++;
+        results.push({
+          orderId: candidate.order_id,
+          orderNumber: candidate.order_number,
+          provider: candidate.provider,
+          reference: candidate.reference,
+          outcome: 'STILL_PENDING',
+          detail: verified.message || 'Gateway shows payment is not completed yet.',
+        });
+      }
+    } catch (err) {
+      unresolvedCount++;
+      const message = err instanceof Error ? err.message : 'Unable to confirm gateway outcome.';
+      await recordPaymentErrorDiagnosticBestEffort({
+        orderId: candidate.order_id,
+        errorCode: err instanceof AppError ? err.code : 'RECONCILIATION_UNRESOLVED',
+        errorMessage: message,
+        pendingReconciliationNote: `Reconciliation check could not establish outcome for ${candidate.provider} (${candidate.reference}): ${message}`,
+      });
+      results.push({
+        orderId: candidate.order_id,
+        orderNumber: candidate.order_number,
+        provider: candidate.provider,
+        reference: candidate.reference,
+        outcome: 'UNRESOLVED',
+        detail: message,
+      });
+    }
+  }
+
+  return {
+    checkedCount: candidatesRes.rows.length,
+    settledCount,
+    failedCount,
+    unresolvedCount,
+    results,
+  };
+}
+
 export async function refundOrderPayment(
   actor: AuthUser,
   orderId: string,
@@ -1092,7 +2182,9 @@ export async function refundOrderPayment(
       order_number: string;
       customer_id: string;
       payment_status: string;
-    }>('SELECT id, order_number, customer_id, payment_status FROM orders WHERE id = $1 LIMIT 1', [orderId]);
+    }>('SELECT id, order_number, customer_id, payment_status FROM orders WHERE id = $1 LIMIT 1 FOR UPDATE', [
+      orderId,
+    ]);
     if (!found) throw new NotFoundError('Order not found.');
     if (found.payment_status !== 'PAID') {
       throw new ConflictError('Only paid orders can be refunded.');
