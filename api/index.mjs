@@ -287,26 +287,28 @@ function sanitizePostgresUrlInput(rawUrl) {
   return value;
 }
 function sanitizeGatewaySecret(rawSecret) {
-  let value = sanitizeEnvScalar(rawSecret);
+  const normalized = (rawSecret ?? "").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/\u00A0/g, " ");
+  let value = sanitizeEnvScalar(normalized);
+  value = value.replace(/^export\s+/i, "").trim();
   const envAssignMatch = value.match(/^[A-Z][A-Z0-9_]{2,}\s*=\s*(.+)$/);
   if (envAssignMatch) {
     value = sanitizeEnvScalar(envAssignMatch[1]);
   }
+  value = value.replace(/^Bearer\s+/i, "").trim();
+  value = value.replace(/^(?:\\r|\\n)+|(?:\\r|\\n)+$/g, "").trim();
+  value = sanitizeEnvScalar(value);
   return value;
 }
 function classifyKeyPrefix(provider, value) {
   if (!value) return "none";
-  if (provider === "PAYSTACK") {
-    if (/^sk_live_/i.test(value)) return "sk_live_***";
-    if (/^sk_test_/i.test(value)) return "sk_test_***";
-    if (/^pk_live_/i.test(value)) return "pk_live_***";
-    if (/^pk_test_/i.test(value)) return "pk_test_***";
-    return `unrecognized(len=${value.length})`;
-  }
+  if (/^sk_live_/i.test(value)) return "sk_live_***";
+  if (/^sk_test_/i.test(value)) return "sk_test_***";
+  if (/^pk_live_/i.test(value)) return "pk_live_***";
+  if (/^pk_test_/i.test(value)) return "pk_test_***";
   if (/^FLWSECK_TEST/i.test(value)) return "FLWSECK_TEST***";
   if (/^FLWSECK-/i.test(value)) return "FLWSECK-***";
   if (/^FLWPUBK/i.test(value)) return "FLWPUBK***";
-  return `unrecognized(len=${value.length})`;
+  return `${provider.toLowerCase()}_unrecognized(len=${value.length})`;
 }
 function inspectGatewayCredential(provider, rawOverride) {
   const raw = rawOverride !== void 0 ? rawOverride : provider === "PAYSTACK" ? process.env.PAYSTACK_SECRET_KEY : process.env.FLW_SECRET_KEY;
@@ -318,10 +320,12 @@ function inspectGatewayCredential(provider, rawOverride) {
       validFormat: false,
       issue: "MISSING",
       prefixClassification: "none",
+      keyLength: 0,
       key: null
     };
   }
   const prefixClassification = classifyKeyPrefix(provider, clean);
+  const keyLength = clean.length;
   if (isPlaceholder(clean)) {
     return {
       provider,
@@ -329,6 +333,7 @@ function inspectGatewayCredential(provider, rawOverride) {
       validFormat: false,
       issue: "PLACEHOLDER",
       prefixClassification,
+      keyLength,
       key: null
     };
   }
@@ -339,6 +344,7 @@ function inspectGatewayCredential(provider, rawOverride) {
       validFormat: false,
       issue: "CONTAINS_WHITESPACE",
       prefixClassification,
+      keyLength,
       key: null
     };
   }
@@ -349,6 +355,29 @@ function inspectGatewayCredential(provider, rawOverride) {
       validFormat: false,
       issue: "PUBLIC_KEY_USED",
       prefixClassification,
+      keyLength,
+      key: null
+    };
+  }
+  if (provider === "PAYSTACK" && /^FLW(SECK|PUBK)/i.test(clean) || provider === "FLUTTERWAVE" && /^(sk|pk)_(live|test)_/i.test(clean)) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: "WRONG_PROVIDER_KEY",
+      prefixClassification,
+      keyLength,
+      key: null
+    };
+  }
+  if (provider === "PAYSTACK" && !/^sk_(live|test)_/i.test(clean) || provider === "FLUTTERWAVE" && !/^FLWSECK/i.test(clean)) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: "INVALID_PREFIX",
+      prefixClassification,
+      keyLength,
       key: null
     };
   }
@@ -358,6 +387,7 @@ function inspectGatewayCredential(provider, rawOverride) {
     validFormat: true,
     issue: "OK",
     prefixClassification,
+    keyLength,
     key: clean
   };
 }
@@ -3514,8 +3544,16 @@ async function recordPaymentErrorDiagnosticBestEffort(params) {
 }
 function getInvalidCredentialUserMessage(provider, issue) {
   const label = provider === "PAYSTACK" ? "Paystack" : "Flutterwave";
+  const expectedPrefix = provider === "PAYSTACK" ? "sk_live_... or sk_test_..." : "FLWSECK-... or FLWSECK_TEST-...";
   if (issue === "PUBLIC_KEY_USED") {
     return `${label} secret key is misconfigured (a public key was provided instead of a secret key).`;
+  }
+  if (issue === "WRONG_PROVIDER_KEY") {
+    const other = provider === "PAYSTACK" ? "Flutterwave" : "Paystack";
+    return `${label} secret key is misconfigured (a ${other} key was provided instead of a ${label} secret key).`;
+  }
+  if (issue === "INVALID_PREFIX") {
+    return `${label} secret key has an invalid format (expected a ${label} secret key starting with ${expectedPrefix}).`;
   }
   if (issue === "CONTAINS_WHITESPACE") {
     return `${label} secret key contains invalid whitespace or formatting.`;
@@ -3671,6 +3709,7 @@ async function initializeOrderPayment(customer, orderId, overrideProvider, reque
             provider,
             keyConfigured: true,
             prefixClassification: cred.prefixClassification,
+            keyLength: cred.keyLength,
             httpStatus: resp.status,
             errorCategory: errorCode,
             gatewayMessage: rawGatewayMessage || null
@@ -3683,7 +3722,7 @@ async function initializeOrderPayment(customer, orderId, overrideProvider, reque
           throw new AppError(
             502,
             errorCode,
-            authFailed ? rawGatewayMessage || `${providerLabel} authentication failed. Verify ${envVarName} configuration.` : rawGatewayMessage || `${providerLabel} could not initialize this payment session. Please try again.`
+            authFailed ? `${providerLabel} gateway rejected authentication${rawGatewayMessage ? ` ("${rawGatewayMessage}")` : ""}. Please verify your ${providerLabel} secret key configuration or try another payment method.` : rawGatewayMessage || `${providerLabel} could not initialize this payment session. Please try again.`
           );
         }
         const rawCheckoutUrl = provider === "FLUTTERWAVE" ? json.data?.link : json.data?.authorization_url;
@@ -4525,7 +4564,7 @@ async function verifyOrderPaymentWithGateway(actor, input, requestId, options) {
         throw new AppError(
           502,
           authErr ? "PAYMENT_GATEWAY_AUTH_ERROR" : "PAYMENT_GATEWAY_ERROR",
-          msg || "Could not verify transaction with Paystack."
+          authErr ? `Paystack gateway rejected authentication${msg ? ` ("${msg}")` : ""}.` : msg || "Could not verify transaction with Paystack."
         );
       }
     } catch (err) {
@@ -4654,7 +4693,7 @@ async function verifyOrderPaymentWithGateway(actor, input, requestId, options) {
       throw new AppError(
         502,
         authErr ? "PAYMENT_GATEWAY_AUTH_ERROR" : "PAYMENT_GATEWAY_ERROR",
-        msg || "Could not verify transaction with Flutterwave."
+        authErr ? `Flutterwave gateway rejected authentication${msg ? ` ("${msg}")` : ""}.` : msg || "Could not verify transaction with Flutterwave."
       );
     }
   } catch (err) {
@@ -4989,6 +5028,111 @@ async function refundOrderPayment(actor, orderId, reason, requestId) {
     category: "ORDER"
   });
   return { status: "REFUNDED" };
+}
+async function getGatewayDiagnostics(options) {
+  const paystackCred = inspectGatewayCredential("PAYSTACK");
+  const flwCred = inspectGatewayCredential("FLUTTERWAVE");
+  const flwWebhookConfigured = Boolean(sanitizeGatewaySecret(process.env.FLW_WEBHOOK_HASH));
+  const paystackDiag = {
+    envVar: "PAYSTACK_SECRET_KEY",
+    configured: paystackCred.configured,
+    validFormat: paystackCred.validFormat,
+    issue: paystackCred.issue,
+    prefixClassification: paystackCred.prefixClassification,
+    keyLength: paystackCred.keyLength,
+    webhookSecretConfigured: Boolean(paystackCred.key)
+  };
+  const flwDiag = {
+    envVar: "FLW_SECRET_KEY",
+    configured: flwCred.configured,
+    validFormat: flwCred.validFormat,
+    issue: flwCred.issue,
+    prefixClassification: flwCred.prefixClassification,
+    keyLength: flwCred.keyLength,
+    webhookSecretConfigured: flwWebhookConfigured
+  };
+  if (options?.probe) {
+    const fetchImpl = options.fetchFn || fetch;
+    const timeoutMs = options.timeoutMs ?? 8e3;
+    if (paystackCred.validFormat && paystackCred.key) {
+      try {
+        const resp = await fetchWithTimeout(
+          fetchImpl,
+          "https://api.paystack.co/transaction?perPage=1",
+          {
+            method: "GET",
+            headers: { Authorization: `Bearer ${paystackCred.key}` }
+          },
+          timeoutMs
+        );
+        const parsed = await parseGatewayJsonResponse(resp, "PAYSTACK");
+        const msg = parsed.ok && typeof parsed.data.message === "string" ? parsed.data.message : null;
+        paystackDiag.liveProbe = {
+          attempted: true,
+          ok: Boolean(resp.ok && parsed.ok && parsed.data.status === true),
+          httpStatus: resp.status,
+          gatewayMessage: msg
+        };
+      } catch (err) {
+        paystackDiag.liveProbe = {
+          attempted: true,
+          ok: false,
+          httpStatus: null,
+          gatewayMessage: err instanceof Error ? err.message : "Probe request failed"
+        };
+      }
+    } else {
+      paystackDiag.liveProbe = {
+        attempted: false,
+        ok: false,
+        httpStatus: null,
+        gatewayMessage: paystackCred.configured ? `Skipped due to ${paystackCred.issue}` : "PAYSTACK_SECRET_KEY missing"
+      };
+    }
+    if (flwCred.validFormat && flwCred.key) {
+      try {
+        const resp = await fetchWithTimeout(
+          fetchImpl,
+          "https://api.flutterwave.com/v3/banks/NG",
+          {
+            method: "GET",
+            headers: { Authorization: `Bearer ${flwCred.key}` }
+          },
+          timeoutMs
+        );
+        const parsed = await parseGatewayJsonResponse(resp, "FLUTTERWAVE");
+        const msg = parsed.ok && typeof parsed.data.message === "string" ? parsed.data.message : null;
+        flwDiag.liveProbe = {
+          attempted: true,
+          ok: Boolean(resp.ok && parsed.ok && parsed.data.status === "success"),
+          httpStatus: resp.status,
+          gatewayMessage: msg
+        };
+      } catch (err) {
+        flwDiag.liveProbe = {
+          attempted: true,
+          ok: false,
+          httpStatus: null,
+          gatewayMessage: err instanceof Error ? err.message : "Probe request failed"
+        };
+      }
+    } else {
+      flwDiag.liveProbe = {
+        attempted: false,
+        ok: false,
+        httpStatus: null,
+        gatewayMessage: flwCred.configured ? `Skipped due to ${flwCred.issue}` : "FLW_SECRET_KEY missing"
+      };
+    }
+  }
+  return {
+    environment: getAppEnvironment(),
+    vercelEnv: process.env.VERCEL_ENV?.trim() || null,
+    nodeEnv: process.env.NODE_ENV?.trim() || null,
+    sandboxFallbackEnabled: canUseSandboxPaymentFallback(),
+    paystack: paystackDiag,
+    flutterwave: flwDiag
+  };
 }
 
 // src/server/services/orderService.ts
@@ -8934,6 +9078,14 @@ adminRouter.post(
       requestId: req.requestId
     });
     res.json(summary);
+  })
+);
+adminRouter.get(
+  "/payments/gateway-diagnostics",
+  asyncHandler(async (req, res) => {
+    const probe = req.query.probe === "true";
+    const diagnostics = await getGatewayDiagnostics({ probe });
+    res.json(diagnostics);
   })
 );
 

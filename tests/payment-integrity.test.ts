@@ -11,6 +11,7 @@ import { createApiApp } from '../src/server/app';
 import { createOrder } from '../src/server/services/orderService';
 import {
   findInconsistentPaymentRecords,
+  getGatewayDiagnostics,
   getSandboxWebhookSecret,
   initializeOrderPayment,
   initializeUssdBankCharge,
@@ -234,14 +235,41 @@ afterAll(async () => {
 });
 
 describe('Nítòsí Payment Initialization, State Integrity, Webhooks, USSD & Reconciliation Suite', () => {
-  it('sanitizes gateway credentials and classifies missing/placeholder/whitespace/public keys without exposing secrets', () => {
+  it('sanitizes gateway credentials and classifies missing/placeholder/whitespace/public/wrong-provider/invalid-prefix keys without exposing secrets', () => {
     expect(sanitizeGatewaySecret('  "PAYSTACK_SECRET_KEY=sk_live_abc123" \n')).toBe('sk_live_abc123');
+    expect(sanitizeGatewaySecret('Bearer sk_live_copied_with_bearer\\n')).toBe('sk_live_copied_with_bearer');
+    expect(sanitizeGatewaySecret('export FLW_SECRET_KEY="FLWSECK-exported\\r\\n"')).toBe('FLWSECK-exported');
+    expect(sanitizeGatewaySecret('sk_test_\u200Bzero\uFEFFwidth')).toBe('sk_test_zerowidth');
     expect(inspectGatewayCredential('PAYSTACK', '').issue).toBe('MISSING');
     expect(inspectGatewayCredential('PAYSTACK', 'pk_live_12345')).toMatchObject({
       configured: true,
       validFormat: false,
       issue: 'PUBLIC_KEY_USED',
       prefixClassification: 'pk_live_***',
+      key: null,
+    });
+    expect(inspectGatewayCredential('PAYSTACK', 'FLWSECK-swapped-key')).toMatchObject({
+      configured: true,
+      validFormat: false,
+      issue: 'WRONG_PROVIDER_KEY',
+      key: null,
+    });
+    expect(inspectGatewayCredential('PAYSTACK', 'not_a_paystack_secret')).toMatchObject({
+      configured: true,
+      validFormat: false,
+      issue: 'INVALID_PREFIX',
+      key: null,
+    });
+    expect(inspectGatewayCredential('FLUTTERWAVE', 'sk_live_swapped_key')).toMatchObject({
+      configured: true,
+      validFormat: false,
+      issue: 'WRONG_PROVIDER_KEY',
+      key: null,
+    });
+    expect(inspectGatewayCredential('FLUTTERWAVE', 'webhook_hash_not_secret')).toMatchObject({
+      configured: true,
+      validFormat: false,
+      issue: 'INVALID_PREFIX',
       key: null,
     });
     expect(inspectGatewayCredential('PAYSTACK', 'secret').issue).toBe('PLACEHOLDER');
@@ -251,7 +279,7 @@ describe('Nítòsí Payment Initialization, State Integrity, Webhooks, USSD & Re
       issue: 'PUBLIC_KEY_USED',
       prefixClassification: 'FLWPUBK***',
     });
-    expect(inspectGatewayCredential('PAYSTACK', 'sk_test_validkey')).toMatchObject({
+    expect(inspectGatewayCredential('PAYSTACK', 'Bearer sk_test_validkey\\n')).toMatchObject({
       validFormat: true,
       issue: 'OK',
       prefixClassification: 'sk_test_***',
@@ -1209,5 +1237,48 @@ describe('Nítòsí Payment Initialization, State Integrity, Webhooks, USSD & Re
     expect(accountViewSource).not.toContain("'/api/payments/webhook'");
     expect(cartDrawerSource).toContain("'/api/payments/sandbox/complete'");
     expect(cartDrawerSource).toContain('handleRetryPayment');
+  });
+
+  it('Gateway diagnostics reports safe key classification and live probe status without exposing raw secrets', async () => {
+    process.env.PAYSTACK_SECRET_KEY = 'sk_live_secret_do_not_expose_1234';
+    process.env.FLW_SECRET_KEY = 'FLWPUBK_TEST-wrong-public-key';
+
+    const report = await getGatewayDiagnostics({
+      probe: true,
+      fetchFn: async (url) => {
+        expect(String(url)).toContain('api.paystack.co');
+        return new Response(JSON.stringify({ status: false, message: 'Invalid key' }), { status: 401 });
+      },
+    });
+
+    expect(report.paystack).toMatchObject({
+      envVar: 'PAYSTACK_SECRET_KEY',
+      configured: true,
+      validFormat: true,
+      issue: 'OK',
+      prefixClassification: 'sk_live_***',
+      liveProbe: {
+        attempted: true,
+        ok: false,
+        httpStatus: 401,
+        gatewayMessage: 'Invalid key',
+      },
+    });
+    expect(report.flutterwave).toMatchObject({
+      envVar: 'FLW_SECRET_KEY',
+      configured: true,
+      validFormat: false,
+      issue: 'PUBLIC_KEY_USED',
+      liveProbe: {
+        attempted: false,
+        ok: false,
+      },
+    });
+    expect(JSON.stringify(report)).not.toContain('sk_live_secret_do_not_expose_1234');
+    expect(JSON.stringify(report)).not.toContain('FLWPUBK_TEST-wrong-public-key');
+
+    // HTTP route strictly rejects unauthenticated/non-admin callers
+    const unauthRes = await fetch(`${baseUrl}/api/admin/payments/gateway-diagnostics`);
+    expect(unauthRes.status).toBe(401);
   });
 });

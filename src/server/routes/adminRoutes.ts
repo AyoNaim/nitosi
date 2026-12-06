@@ -13,6 +13,7 @@ import {
 } from '../services/adminService';
 import {
   findInconsistentPaymentRecords,
+  getGatewayDiagnostics,
   reconcilePendingPayments,
   refundOrderPayment,
 } from '../services/paymentService';
@@ -131,6 +132,15 @@ adminRouter.post(
       requestId: req.requestId,
     });
     res.json(summary);
+  }),
+);
+
+adminRouter.get(
+  '/payments/gateway-diagnostics',
+  asyncHandler(async (req, res) => {
+    const probe = req.query.probe === 'true';
+    const diagnostics = await getGatewayDiagnostics({ probe });
+    res.json(diagnostics);
   }),
 );
 

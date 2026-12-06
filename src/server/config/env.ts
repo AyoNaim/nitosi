@@ -82,11 +82,18 @@ export function sanitizePostgresUrlInput(rawUrl: string | undefined): string {
 }
 
 export function sanitizeGatewaySecret(rawSecret: string | undefined): string {
-  let value = sanitizeEnvScalar(rawSecret);
+  const normalized = (rawSecret ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ');
+  let value = sanitizeEnvScalar(normalized);
+  value = value.replace(/^export\s+/i, '').trim();
   const envAssignMatch = value.match(/^[A-Z][A-Z0-9_]{2,}\s*=\s*(.+)$/);
   if (envAssignMatch) {
     value = sanitizeEnvScalar(envAssignMatch[1]);
   }
+  value = value.replace(/^Bearer\s+/i, '').trim();
+  value = value.replace(/^(?:\\r|\\n)+|(?:\\r|\\n)+$/g, '').trim();
+  value = sanitizeEnvScalar(value);
   return value;
 }
 
@@ -95,7 +102,9 @@ export type GatewayCredentialIssue =
   | 'MISSING'
   | 'PLACEHOLDER'
   | 'CONTAINS_WHITESPACE'
-  | 'PUBLIC_KEY_USED';
+  | 'PUBLIC_KEY_USED'
+  | 'WRONG_PROVIDER_KEY'
+  | 'INVALID_PREFIX';
 
 export interface GatewayCredentialInspection {
   provider: 'FLUTTERWAVE' | 'PAYSTACK';
@@ -103,22 +112,20 @@ export interface GatewayCredentialInspection {
   validFormat: boolean;
   issue: GatewayCredentialIssue;
   prefixClassification: string;
+  keyLength: number;
   key: string | null;
 }
 
 function classifyKeyPrefix(provider: 'FLUTTERWAVE' | 'PAYSTACK', value: string): string {
   if (!value) return 'none';
-  if (provider === 'PAYSTACK') {
-    if (/^sk_live_/i.test(value)) return 'sk_live_***';
-    if (/^sk_test_/i.test(value)) return 'sk_test_***';
-    if (/^pk_live_/i.test(value)) return 'pk_live_***';
-    if (/^pk_test_/i.test(value)) return 'pk_test_***';
-    return `unrecognized(len=${value.length})`;
-  }
+  if (/^sk_live_/i.test(value)) return 'sk_live_***';
+  if (/^sk_test_/i.test(value)) return 'sk_test_***';
+  if (/^pk_live_/i.test(value)) return 'pk_live_***';
+  if (/^pk_test_/i.test(value)) return 'pk_test_***';
   if (/^FLWSECK_TEST/i.test(value)) return 'FLWSECK_TEST***';
   if (/^FLWSECK-/i.test(value)) return 'FLWSECK-***';
   if (/^FLWPUBK/i.test(value)) return 'FLWPUBK***';
-  return `unrecognized(len=${value.length})`;
+  return `${provider.toLowerCase()}_unrecognized(len=${value.length})`;
 }
 
 export function inspectGatewayCredential(
@@ -140,11 +147,13 @@ export function inspectGatewayCredential(
       validFormat: false,
       issue: 'MISSING',
       prefixClassification: 'none',
+      keyLength: 0,
       key: null,
     };
   }
 
   const prefixClassification = classifyKeyPrefix(provider, clean);
+  const keyLength = clean.length;
 
   if (isPlaceholder(clean)) {
     return {
@@ -153,6 +162,7 @@ export function inspectGatewayCredential(
       validFormat: false,
       issue: 'PLACEHOLDER',
       prefixClassification,
+      keyLength,
       key: null,
     };
   }
@@ -164,6 +174,7 @@ export function inspectGatewayCredential(
       validFormat: false,
       issue: 'CONTAINS_WHITESPACE',
       prefixClassification,
+      keyLength,
       key: null,
     };
   }
@@ -178,6 +189,37 @@ export function inspectGatewayCredential(
       validFormat: false,
       issue: 'PUBLIC_KEY_USED',
       prefixClassification,
+      keyLength,
+      key: null,
+    };
+  }
+
+  if (
+    (provider === 'PAYSTACK' && /^FLW(SECK|PUBK)/i.test(clean)) ||
+    (provider === 'FLUTTERWAVE' && /^(sk|pk)_(live|test)_/i.test(clean))
+  ) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: 'WRONG_PROVIDER_KEY',
+      prefixClassification,
+      keyLength,
+      key: null,
+    };
+  }
+
+  if (
+    (provider === 'PAYSTACK' && !/^sk_(live|test)_/i.test(clean)) ||
+    (provider === 'FLUTTERWAVE' && !/^FLWSECK/i.test(clean))
+  ) {
+    return {
+      provider,
+      configured: true,
+      validFormat: false,
+      issue: 'INVALID_PREFIX',
+      prefixClassification,
+      keyLength,
       key: null,
     };
   }
@@ -188,6 +230,7 @@ export function inspectGatewayCredential(
     validFormat: true,
     issue: 'OK',
     prefixClassification,
+    keyLength,
     key: clean,
   };
 }

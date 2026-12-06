@@ -385,8 +385,16 @@ function getInvalidCredentialUserMessage(
   issue: string,
 ): string {
   const label = provider === 'PAYSTACK' ? 'Paystack' : 'Flutterwave';
+  const expectedPrefix = provider === 'PAYSTACK' ? 'sk_live_... or sk_test_...' : 'FLWSECK-... or FLWSECK_TEST-...';
   if (issue === 'PUBLIC_KEY_USED') {
     return `${label} secret key is misconfigured (a public key was provided instead of a secret key).`;
+  }
+  if (issue === 'WRONG_PROVIDER_KEY') {
+    const other = provider === 'PAYSTACK' ? 'Flutterwave' : 'Paystack';
+    return `${label} secret key is misconfigured (a ${other} key was provided instead of a ${label} secret key).`;
+  }
+  if (issue === 'INVALID_PREFIX') {
+    return `${label} secret key has an invalid format (expected a ${label} secret key starting with ${expectedPrefix}).`;
   }
   if (issue === 'CONTAINS_WHITESPACE') {
     return `${label} secret key contains invalid whitespace or formatting.`;
@@ -609,6 +617,7 @@ export async function initializeOrderPayment(
             provider,
             keyConfigured: true,
             prefixClassification: cred.prefixClassification,
+            keyLength: cred.keyLength,
             httpStatus: resp.status,
             errorCategory: errorCode,
             gatewayMessage: rawGatewayMessage || null,
@@ -624,7 +633,7 @@ export async function initializeOrderPayment(
             502,
             errorCode,
             authFailed
-              ? rawGatewayMessage || `${providerLabel} authentication failed. Verify ${envVarName} configuration.`
+              ? `${providerLabel} gateway rejected authentication${rawGatewayMessage ? ` ("${rawGatewayMessage}")` : ''}. Please verify your ${providerLabel} secret key configuration or try another payment method.`
               : rawGatewayMessage || `${providerLabel} could not initialize this payment session. Please try again.`,
           );
         }
@@ -1691,7 +1700,9 @@ export async function verifyOrderPaymentWithGateway(
         throw new AppError(
           502,
           authErr ? 'PAYMENT_GATEWAY_AUTH_ERROR' : 'PAYMENT_GATEWAY_ERROR',
-          msg || 'Could not verify transaction with Paystack.',
+          authErr
+            ? `Paystack gateway rejected authentication${msg ? ` ("${msg}")` : ''}.`
+            : msg || 'Could not verify transaction with Paystack.',
         );
       }
     } catch (err) {
@@ -1843,7 +1854,9 @@ export async function verifyOrderPaymentWithGateway(
       throw new AppError(
         502,
         authErr ? 'PAYMENT_GATEWAY_AUTH_ERROR' : 'PAYMENT_GATEWAY_ERROR',
-        msg || 'Could not verify transaction with Flutterwave.',
+        authErr
+          ? `Flutterwave gateway rejected authentication${msg ? ` ("${msg}")` : ''}.`
+          : msg || 'Could not verify transaction with Flutterwave.',
       );
     }
   } catch (err) {
@@ -2220,4 +2233,145 @@ export async function refundOrderPayment(
   });
 
   return { status: 'REFUNDED' };
+}
+
+export interface GatewayProviderDiagnostics {
+  envVar: 'PAYSTACK_SECRET_KEY' | 'FLW_SECRET_KEY';
+  configured: boolean;
+  validFormat: boolean;
+  issue: string;
+  prefixClassification: string;
+  keyLength: number;
+  webhookSecretConfigured: boolean;
+  liveProbe?: {
+    attempted: boolean;
+    ok: boolean;
+    httpStatus: number | null;
+    gatewayMessage: string | null;
+  };
+}
+
+export interface GatewayDiagnosticsReport {
+  environment: string;
+  vercelEnv: string | null;
+  nodeEnv: string | null;
+  sandboxFallbackEnabled: boolean;
+  paystack: GatewayProviderDiagnostics;
+  flutterwave: GatewayProviderDiagnostics;
+}
+
+export async function getGatewayDiagnostics(options?: {
+  probe?: boolean;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<GatewayDiagnosticsReport> {
+  const paystackCred = inspectGatewayCredential('PAYSTACK');
+  const flwCred = inspectGatewayCredential('FLUTTERWAVE');
+  const flwWebhookConfigured = Boolean(sanitizeGatewaySecret(process.env.FLW_WEBHOOK_HASH));
+
+  const paystackDiag: GatewayProviderDiagnostics = {
+    envVar: 'PAYSTACK_SECRET_KEY',
+    configured: paystackCred.configured,
+    validFormat: paystackCred.validFormat,
+    issue: paystackCred.issue,
+    prefixClassification: paystackCred.prefixClassification,
+    keyLength: paystackCred.keyLength,
+    webhookSecretConfigured: Boolean(paystackCred.key),
+  };
+
+  const flwDiag: GatewayProviderDiagnostics = {
+    envVar: 'FLW_SECRET_KEY',
+    configured: flwCred.configured,
+    validFormat: flwCred.validFormat,
+    issue: flwCred.issue,
+    prefixClassification: flwCred.prefixClassification,
+    keyLength: flwCred.keyLength,
+    webhookSecretConfigured: flwWebhookConfigured,
+  };
+
+  if (options?.probe) {
+    const fetchImpl = options.fetchFn || fetch;
+    const timeoutMs = options.timeoutMs ?? 8_000;
+
+    if (paystackCred.validFormat && paystackCred.key) {
+      try {
+        const resp = await fetchWithTimeout(
+          fetchImpl,
+          'https://api.paystack.co/transaction?perPage=1',
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${paystackCred.key}` },
+          },
+          timeoutMs,
+        );
+        const parsed = await parseGatewayJsonResponse(resp, 'PAYSTACK');
+        const msg = parsed.ok && typeof parsed.data.message === 'string' ? parsed.data.message : null;
+        paystackDiag.liveProbe = {
+          attempted: true,
+          ok: Boolean(resp.ok && parsed.ok && parsed.data.status === true),
+          httpStatus: resp.status,
+          gatewayMessage: msg,
+        };
+      } catch (err) {
+        paystackDiag.liveProbe = {
+          attempted: true,
+          ok: false,
+          httpStatus: null,
+          gatewayMessage: err instanceof Error ? err.message : 'Probe request failed',
+        };
+      }
+    } else {
+      paystackDiag.liveProbe = {
+        attempted: false,
+        ok: false,
+        httpStatus: null,
+        gatewayMessage: paystackCred.configured ? `Skipped due to ${paystackCred.issue}` : 'PAYSTACK_SECRET_KEY missing',
+      };
+    }
+
+    if (flwCred.validFormat && flwCred.key) {
+      try {
+        const resp = await fetchWithTimeout(
+          fetchImpl,
+          'https://api.flutterwave.com/v3/banks/NG',
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${flwCred.key}` },
+          },
+          timeoutMs,
+        );
+        const parsed = await parseGatewayJsonResponse(resp, 'FLUTTERWAVE');
+        const msg = parsed.ok && typeof parsed.data.message === 'string' ? parsed.data.message : null;
+        flwDiag.liveProbe = {
+          attempted: true,
+          ok: Boolean(resp.ok && parsed.ok && parsed.data.status === 'success'),
+          httpStatus: resp.status,
+          gatewayMessage: msg,
+        };
+      } catch (err) {
+        flwDiag.liveProbe = {
+          attempted: true,
+          ok: false,
+          httpStatus: null,
+          gatewayMessage: err instanceof Error ? err.message : 'Probe request failed',
+        };
+      }
+    } else {
+      flwDiag.liveProbe = {
+        attempted: false,
+        ok: false,
+        httpStatus: null,
+        gatewayMessage: flwCred.configured ? `Skipped due to ${flwCred.issue}` : 'FLW_SECRET_KEY missing',
+      };
+    }
+  }
+
+  return {
+    environment: getAppEnvironment(),
+    vercelEnv: process.env.VERCEL_ENV?.trim() || null,
+    nodeEnv: process.env.NODE_ENV?.trim() || null,
+    sandboxFallbackEnabled: canUseSandboxPaymentFallback(),
+    paystack: paystackDiag,
+    flutterwave: flwDiag,
+  };
 }
