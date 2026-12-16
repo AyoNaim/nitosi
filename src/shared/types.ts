@@ -475,17 +475,17 @@ export interface LiveOrderTrackingData {
   deliveryStatus: DeliveryStatus | null;
   dispatchCycleStatus: string | null;
   operationalStage:
-    | 'AWAITING_PAYMENT'
-    | 'AWAITING_VERIFICATION'
-    | 'WAITING_FOR_RIDER'
-    | 'RIDER_ASSIGNED'
-    | 'RIDER_AT_PICKUP'
-    | 'PICKED_UP'
-    | 'HEADING_TO_DROPOFF'
-    | 'ARRIVED_AT_DROPOFF'
-    | 'COMPLETED'
-    | 'CANCELLED'
-    | 'ISSUE_REPORTED';
+  | 'AWAITING_PAYMENT'
+  | 'AWAITING_VERIFICATION'
+  | 'WAITING_FOR_RIDER'
+  | 'RIDER_ASSIGNED'
+  | 'RIDER_AT_PICKUP'
+  | 'PICKED_UP'
+  | 'HEADING_TO_DROPOFF'
+  | 'ARRIVED_AT_DROPOFF'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'ISSUE_REPORTED';
   operationalLabel: string;
   operationalSubtitle: string;
   estimatedMinutes: number | null;

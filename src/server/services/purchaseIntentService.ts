@@ -428,13 +428,13 @@ export async function revalidatePurchaseIntent(
     const totals =
       availableItems.length > 0
         ? calculateOrderTotalsKobo({
-            lineItems: availableItems.map((i) => ({
-              unitPriceKobo: i.liveUnitPriceKobo,
-              quantity: i.validatedQuantity,
-            })),
-            fulfilmentMethod: payload.fulfilmentMethod,
-            deliveryArea,
-          })
+          lineItems: availableItems.map((i) => ({
+            unitPriceKobo: i.liveUnitPriceKobo,
+            quantity: i.validatedQuantity,
+          })),
+          fulfilmentMethod: payload.fulfilmentMethod,
+          deliveryArea,
+        })
         : null;
 
     return {

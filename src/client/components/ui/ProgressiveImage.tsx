@@ -46,9 +46,8 @@ export function ProgressiveImage({
           referrerPolicy="no-referrer"
           onLoad={() => setLoaded(true)}
           onError={() => setFailed(true)}
-          className={`h-full w-full object-cover transition-opacity duration-300 ease-out ${
-            priority || loaded ? 'opacity-100' : 'opacity-0'
-          }`}
+          className={`h-full w-full object-cover transition-opacity duration-300 ease-out ${priority || loaded ? 'opacity-100' : 'opacity-0'
+            }`}
         />
       )}
     </div>

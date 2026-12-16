@@ -160,14 +160,14 @@ seoRouter.get(
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${entries
-  .map(
-    (entry) => `  <url>
+        .map(
+          (entry) => `  <url>
     <loc>${escapeXml(entry.loc)}</loc>${entry.lastmod ? `\n    <lastmod>${escapeXml(entry.lastmod)}</lastmod>` : ''}
     <changefreq>${entry.changefreq}</changefreq>
     <priority>${entry.priority}</priority>
   </url>`,
-  )
-  .join('\n')}
+        )
+        .join('\n')}
 </urlset>`;
 
     res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');

@@ -1345,7 +1345,7 @@ export async function runMigrations(executor?: DbExecutor): Promise<{ applied: s
     return { applied, skipped };
   } finally {
     if (lockAcquired) {
-      await db.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {});
+      await db.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => { });
     }
   }
 }

@@ -60,12 +60,12 @@ export function GoogleSignInButton({
 
       const payload = event.data as
         | {
-            type?: string;
-            code?: string;
-            intentId?: string | null;
-            returnRoute?: SafeReturnRoute;
-            message?: string;
-          }
+          type?: string;
+          code?: string;
+          intentId?: string | null;
+          returnRoute?: SafeReturnRoute;
+          message?: string;
+        }
         | undefined;
       if (!payload?.type?.startsWith('NITOSI_GOOGLE_AUTH_')) return;
 

@@ -90,7 +90,7 @@ export async function createTestPgDb(): Promise<DbExecutor> {
           await pglite.exec(`RELEASE SAVEPOINT ${sp}`);
           return result;
         } catch (err) {
-          await pglite.exec(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => {});
+          await pglite.exec(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => { });
           throw err;
         }
       }
@@ -109,7 +109,7 @@ export async function createTestPgDb(): Promise<DbExecutor> {
           await pglite.exec('COMMIT');
           return result;
         } catch (err) {
-          await pglite.exec('ROLLBACK').catch(() => {});
+          await pglite.exec('ROLLBACK').catch(() => { });
           throw err;
         }
       } finally {

@@ -158,7 +158,7 @@ export async function verifyAuthToken(token: string, requestId?: string): Promis
          ON CONFLICT (event_id) DO NOTHING`,
         [crypto.randomUUID(), `session-expired-${decoded.sid}`, decoded.sub, decoded.role, decoded.sid, requestId || null],
       )
-      .catch(() => {});
+      .catch(() => { });
     return null;
   }
 

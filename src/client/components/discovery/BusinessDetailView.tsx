@@ -204,10 +204,10 @@ export function BusinessDetailView({
       ogImagePath: business.heroImageUrl || NITOSI_DEFAULT_OG_IMAGE,
       schemas: isVerified
         ? buildBusinessDetailSchemas(originForSchema, {
-            business,
-            menuItems,
-            pharmacyProducts,
-          })
+          business,
+          menuItems,
+          pharmacyProducts,
+        })
         : [],
     };
   }, [data, isError, originForSchema, slug]);
@@ -513,11 +513,10 @@ export function BusinessDetailView({
                       key={cat}
                       type="button"
                       onClick={() => setActiveCategory(cat)}
-                      className={`px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                        activeCategory === cat
+                      className={`px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${activeCategory === cat
                           ? 'bg-[#22221F] text-[#EDE9DF]'
                           : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
-                      }`}
+                        }`}
                     >
                       {cat === 'ALL' ? 'All Items' : cat}
                     </button>
@@ -553,9 +552,8 @@ export function BusinessDetailView({
                   return (
                     <div
                       key={prod.id}
-                      className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition-colors ${
-                        isSelected ? 'bg-[#E6E0D1]' : ''
-                      }`}
+                      className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition-colors ${isSelected ? 'bg-[#E6E0D1]' : ''
+                        }`}
                     >
                       <div className="flex items-start gap-3.5 min-w-0 flex-1">
                         {prod.imageUrl && (
@@ -657,11 +655,11 @@ export function BusinessDetailView({
                                 onClick={() =>
                                   onOpenProductSheet
                                     ? onOpenProductSheet({
-                                        kind: 'PHARMACY_PRODUCT',
-                                        product: prod,
-                                        business,
-                                        pharmacyCheckoutEnabled,
-                                      })
+                                      kind: 'PHARMACY_PRODUCT',
+                                      product: prod,
+                                      business,
+                                      pharmacyCheckoutEnabled,
+                                    })
                                     : handleAddPharmacyToCart(prod)
                                 }
                                 className="min-h-[44px] bg-[#22221F] px-3.5 py-2 text-xs font-medium text-[#EDE9DF] hover:bg-[#B86B49] transition-colors whitespace-nowrap cursor-pointer"
@@ -694,11 +692,10 @@ export function BusinessDetailView({
                                 setRequestedQuery(`${prod.name} (${prod.strengthOrPack})`);
                                 enquiryFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                               }}
-                              className={`min-h-[38px] px-3 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                                isSelected
+                              className={`min-h-[38px] px-3 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${isSelected
                                   ? 'bg-[#B86B49] text-[#EDE9DF]'
                                   : 'border border-[#22221F]/30 text-[#22221F] hover:border-[#22221F]'
-                              }`}
+                                }`}
                             >
                               {isSelected ? 'Selected for Enquiry' : 'Ask Pharmacist'}
                             </button>

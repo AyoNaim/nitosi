@@ -546,11 +546,10 @@ export function AdminOperationsView() {
               value: checkoutEnabled ? 'false' : 'true',
             })
           }
-          className={`px-4 py-2 text-xs font-medium shrink-0 cursor-pointer ${
-            checkoutEnabled
+          className={`px-4 py-2 text-xs font-medium shrink-0 cursor-pointer ${checkoutEnabled
               ? 'border border-[#7A2E2E] text-[#7A2E2E] hover:bg-[#7A2E2E] hover:text-[#EDE9DF]'
               : 'bg-[#2C4A2B] text-[#EDE9DF]'
-          }`}
+            }`}
         >
           {checkoutEnabled ? 'Disable Online Checkout' : 'Enable Pharmacy Checkout'}
         </button>
@@ -605,11 +604,10 @@ export function AdminOperationsView() {
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-3.5 py-2 text-xs font-medium cursor-pointer ${
-              tab === t.id
+            className={`px-3.5 py-2 text-xs font-medium cursor-pointer ${tab === t.id
                 ? 'bg-[#22221F] text-[#EDE9DF]'
                 : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F]'
-            }`}
+              }`}
           >
             {t.label}
           </button>
@@ -808,22 +806,20 @@ export function AdminOperationsView() {
               <button
                 type="button"
                 onClick={() => setProductFilter('ALL')}
-                className={`px-3 py-1.5 cursor-pointer ${
-                  productFilter === 'ALL'
+                className={`px-3 py-1.5 cursor-pointer ${productFilter === 'ALL'
                     ? 'bg-[#22221F] text-[#EDE9DF]'
                     : 'border border-[#22221F]/20 bg-[#F5F2EA]'
-                }`}
+                  }`}
               >
                 All ({overview.pharmacyProducts.length})
               </button>
               <button
                 type="button"
                 onClick={() => setProductFilter('PENDING')}
-                className={`px-3 py-1.5 cursor-pointer ${
-                  productFilter === 'PENDING'
+                className={`px-3 py-1.5 cursor-pointer ${productFilter === 'PENDING'
                     ? 'bg-[#B86B49] text-[#EDE9DF]'
                     : 'border border-[#22221F]/20 bg-[#F5F2EA]'
-                }`}
+                  }`}
               >
                 Needs Review ({pendingProductsCount})
               </button>
@@ -968,11 +964,10 @@ export function AdminOperationsView() {
                         status: art.status === 'PUBLISHED' ? 'DRAFT' : 'PUBLISHED',
                       })
                     }
-                    className={`px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-40 ${
-                      art.status === 'PUBLISHED'
+                    className={`px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-40 ${art.status === 'PUBLISHED'
                         ? 'border border-[#8C4D30] text-[#8C4D30] hover:bg-[#8C4D30] hover:text-[#EDE9DF]'
                         : 'bg-[#2C4A2B] text-[#EDE9DF]'
-                    }`}
+                      }`}
                   >
                     {art.status === 'PUBLISHED' ? 'Move to Draft' : 'Publish Guide'}
                   </button>

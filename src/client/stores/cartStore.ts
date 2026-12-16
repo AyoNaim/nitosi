@@ -278,10 +278,10 @@ export const useCartStore = create<CartState>((set, get) => ({
           quantity <= 0
             ? []
             : state.directItems.map((e) =>
-                e.item.id === itemId
-                  ? { ...e, quantity: Math.min(Math.max(1, e.item.maxStock), 25, quantity) }
-                  : e,
-              );
+              e.item.id === itemId
+                ? { ...e, quantity: Math.min(Math.max(1, e.item.maxStock), 25, quantity) }
+                : e,
+            );
         return {
           directItems: next,
           directBusiness: next.length === 0 ? null : state.directBusiness,
@@ -298,10 +298,10 @@ export const useCartStore = create<CartState>((set, get) => ({
         quantity <= 0
           ? state.items.filter((e) => e.item.id !== itemId)
           : state.items.map((e) =>
-              e.item.id === itemId
-                ? { ...e, quantity: Math.min(Math.max(1, e.item.maxStock), 25, quantity) }
-                : e,
-            );
+            e.item.id === itemId
+              ? { ...e, quantity: Math.min(Math.max(1, e.item.maxStock), 25, quantity) }
+              : e,
+          );
       return {
         items: next,
         businessId: next.length === 0 ? null : state.businessId,
@@ -316,23 +316,23 @@ export const useCartStore = create<CartState>((set, get) => ({
     set((state) =>
       state.checkoutMode === 'direct'
         ? {
-            directBusiness: null,
-            directItems: [],
-            activeIntentId: null,
-            checkoutWarnings: [],
-            intentExpired: false,
-            checkoutMode: 'basket',
-          }
+          directBusiness: null,
+          directItems: [],
+          activeIntentId: null,
+          checkoutWarnings: [],
+          intentExpired: false,
+          checkoutMode: 'basket',
+        }
         : {
-            businessId: null,
-            businessName: null,
-            businessSlug: null,
-            businessType: null,
-            items: [],
-            activeIntentId: null,
-            checkoutWarnings: [],
-            intentExpired: false,
-          },
+          businessId: null,
+          businessName: null,
+          businessSlug: null,
+          businessType: null,
+          items: [],
+          activeIntentId: null,
+          checkoutWarnings: [],
+          intentExpired: false,
+        },
     ),
 
   clearCart: () =>

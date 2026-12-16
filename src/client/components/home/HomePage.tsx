@@ -247,18 +247,16 @@ export function HomePage({
               <button
                 type="button"
                 onClick={() => setSpotTab('PHARMACY')}
-                className={`px-4 py-2 transition-colors cursor-pointer ${
-                  spotTab === 'PHARMACY' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
-                }`}
+                className={`px-4 py-2 transition-colors cursor-pointer ${spotTab === 'PHARMACY' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
+                  }`}
               >
                 Pharmacy Essentials
               </button>
               <button
                 type="button"
                 onClick={() => setSpotTab('FOOD')}
-                className={`px-4 py-2 transition-colors cursor-pointer ${
-                  spotTab === 'FOOD' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
-                }`}
+                className={`px-4 py-2 transition-colors cursor-pointer ${spotTab === 'FOOD' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
+                  }`}
               >
                 Hot Kitchen Plates
               </button>

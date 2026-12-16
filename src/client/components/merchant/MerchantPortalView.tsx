@@ -121,7 +121,7 @@ export function MerchantPortalView({
       .then((sub) => {
         if (active) setPushSubscribed(Boolean(sub));
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       active = false;
     };
@@ -587,20 +587,20 @@ export function MerchantPortalView({
 
   const tabs: { id: 'orders' | 'enquiries' | 'catalogue' | 'wallet' | 'profile' | 'hours'; label: string }[] = isPharmacy
     ? [
-        { id: 'orders', label: `Pharmacy Orders (${orders.length})` },
-        { id: 'enquiries', label: `Enquiry Desk (${enquiries.length})` },
-        { id: 'catalogue', label: 'Pharmacy Catalogue' },
-        { id: 'wallet', label: 'Wallet & Payouts' },
-        { id: 'profile', label: 'Business Profile' },
-        { id: 'hours', label: 'Operating Hours' },
-      ]
+      { id: 'orders', label: `Pharmacy Orders (${orders.length})` },
+      { id: 'enquiries', label: `Enquiry Desk (${enquiries.length})` },
+      { id: 'catalogue', label: 'Pharmacy Catalogue' },
+      { id: 'wallet', label: 'Wallet & Payouts' },
+      { id: 'profile', label: 'Business Profile' },
+      { id: 'hours', label: 'Operating Hours' },
+    ]
     : [
-        { id: 'orders', label: `Order Desk (${orders.length})` },
-        { id: 'catalogue', label: business.type === 'RESTAURANT' ? 'Menu Management' : 'Catalogue / Offerings' },
-        { id: 'wallet', label: 'Wallet & Payouts' },
-        { id: 'profile', label: 'Business Profile' },
-        { id: 'hours', label: 'Operating Hours' },
-      ];
+      { id: 'orders', label: `Order Desk (${orders.length})` },
+      { id: 'catalogue', label: business.type === 'RESTAURANT' ? 'Menu Management' : 'Catalogue / Offerings' },
+      { id: 'wallet', label: 'Wallet & Payouts' },
+      { id: 'profile', label: 'Business Profile' },
+      { id: 'hours', label: 'Operating Hours' },
+    ];
 
   return (
     <div className="mx-auto max-w-[1280px] px-5 py-10 sm:px-8 space-y-8">
@@ -722,11 +722,10 @@ export function MerchantPortalView({
             key={t.id}
             type="button"
             onClick={() => setSection(t.id)}
-            className={`px-4 py-2 text-xs font-medium cursor-pointer ${
-              section === t.id
+            className={`px-4 py-2 text-xs font-medium cursor-pointer ${section === t.id
                 ? 'bg-[#22221F] text-[#EDE9DF]'
                 : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
-            }`}
+              }`}
           >
             {t.label}
           </button>
@@ -763,11 +762,10 @@ export function MerchantPortalView({
                 <div
                   key={ord.id}
                   id={`merchant-order-${ord.id}`}
-                  className={`border p-5 space-y-4 transition-colors ${
-                    isFocused
+                  className={`border p-5 space-y-4 transition-colors ${isFocused
                       ? 'border-2 border-[#B86B49] bg-[#F5F2EA] shadow-md'
                       : 'border-[#22221F]/15 bg-[#F5F2EA]'
-                  }`}
+                    }`}
                 >
                   {isFocused && onClearFocusedOrder && (
                     <div className="flex items-center justify-between text-[11px] font-medium text-[#B86B49]">
@@ -807,9 +805,8 @@ export function MerchantPortalView({
                         </span>
                       </div>
                       <span
-                        className={`font-semibold ${
-                          ord.prescriptionVerified ? 'text-[#2C4A2B]' : 'text-[#8C4D30]'
-                        }`}
+                        className={`font-semibold ${ord.prescriptionVerified ? 'text-[#2C4A2B]' : 'text-[#8C4D30]'
+                          }`}
                       >
                         {ord.prescriptionVerified ? 'Verified by Pharmacist' : 'Verification Required Before Packing'}
                       </span>
@@ -1298,11 +1295,10 @@ export function MerchantPortalView({
                   <button
                     type="button"
                     onClick={() => toggleMenuAvailability.mutate({ id: m.id, isAvailable: !m.isAvailable })}
-                    className={`px-3 py-1.5 text-xs font-medium border cursor-pointer ${
-                      m.isAvailable
+                    className={`px-3 py-1.5 text-xs font-medium border cursor-pointer ${m.isAvailable
                         ? 'border-[#2C4A2B] text-[#2C4A2B]'
                         : 'border-[#7A2E2E] text-[#7A2E2E]'
-                    }`}
+                      }`}
                   >
                     {m.isAvailable ? 'In Stock (Toggle)' : 'Sold Out (Toggle)'}
                   </button>

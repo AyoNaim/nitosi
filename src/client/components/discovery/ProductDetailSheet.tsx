@@ -40,30 +40,30 @@ import { ConfidenceLabel } from '../ui/StatusLabel';
 
 export type ProductSheetTarget =
   | {
-      kind: 'PHARMACY_PRODUCT';
-      product: PharmacyProductItem;
-      business: {
-        id: string;
-        name: string;
-        slug: string;
-        type: BusinessType;
-        area: string;
-        verificationStatus: VerificationStatus;
-      };
-      pharmacyCheckoutEnabled: boolean;
-    }
+    kind: 'PHARMACY_PRODUCT';
+    product: PharmacyProductItem;
+    business: {
+      id: string;
+      name: string;
+      slug: string;
+      type: BusinessType;
+      area: string;
+      verificationStatus: VerificationStatus;
+    };
+    pharmacyCheckoutEnabled: boolean;
+  }
   | {
-      kind: 'MENU_ITEM';
-      item: MenuItemRecord;
-      business: {
-        id: string;
-        name: string;
-        slug: string;
-        type: BusinessType;
-        area: string;
-        verificationStatus: VerificationStatus;
-      };
-    }
+    kind: 'MENU_ITEM';
+    item: MenuItemRecord;
+    business: {
+      id: string;
+      name: string;
+      slug: string;
+      type: BusinessType;
+      area: string;
+      verificationStatus: VerificationStatus;
+    };
+  }
   | null;
 
 interface ProductDetailSheetProps {
@@ -111,13 +111,13 @@ export function ProductDetailSheet({
   const isControlled = prod?.regulatoryClassification === 'PROHIBITED_CONTROLLED';
   const canOrderPharmacyOnline = Boolean(
     prod &&
-      regInfo &&
-      target.kind === 'PHARMACY_PRODUCT' &&
-      target.pharmacyCheckoutEnabled &&
-      business.verificationStatus === 'VERIFIED' &&
-      regInfo.orderable &&
-      prod.indicativePriceKobo !== null &&
-      prod.stockQuantity > 0,
+    regInfo &&
+    target.kind === 'PHARMACY_PRODUCT' &&
+    target.pharmacyCheckoutEnabled &&
+    business.verificationStatus === 'VERIFIED' &&
+    regInfo.orderable &&
+    prod.indicativePriceKobo !== null &&
+    prod.stockQuantity > 0,
   );
   const canOrderDishOnline = Boolean(dish && dish.isAvailable);
   const canOrder = isPharmacy ? canOrderPharmacyOnline : canOrderDishOnline;
@@ -427,9 +427,8 @@ export function ProductDetailSheet({
                   <button
                     type="button"
                     onClick={() => setFulfilmentMethod('DELIVERY')}
-                    className={`min-h-[38px] inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                      fulfilmentMethod === 'DELIVERY' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
-                    }`}
+                    className={`min-h-[38px] inline-flex items-center justify-center gap-1.5 cursor-pointer ${fulfilmentMethod === 'DELIVERY' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
+                      }`}
                   >
                     <Truck className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Delivery</span>
@@ -437,9 +436,8 @@ export function ProductDetailSheet({
                   <button
                     type="button"
                     onClick={() => setFulfilmentMethod('COLLECTION')}
-                    className={`min-h-[38px] inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                      fulfilmentMethod === 'COLLECTION' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
-                    }`}
+                    className={`min-h-[38px] inline-flex items-center justify-center gap-1.5 cursor-pointer ${fulfilmentMethod === 'COLLECTION' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
+                      }`}
                   >
                     <Store className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Pickup</span>

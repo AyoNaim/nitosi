@@ -93,11 +93,10 @@ export function TopBar({ currentRoute, onNavigate, onOpenAuth }: TopBarProps) {
                 key={item.id}
                 href={item.href}
                 onNavigate={() => handleNav(item.id)}
-                className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  active
+                className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${active
                     ? 'text-[#22221F] font-semibold underline decoration-[#B86B49] decoration-2 underline-offset-8'
                     : 'hover:text-[#22221F]'
-                }`}
+                  }`}
               >
                 {item.label}
               </AppLink>

@@ -181,7 +181,7 @@ export function BusinessVerificationPanel({
         if (target && target.verificationId === null) {
           await apiFetch(`/api/merchant/verification/photos/${encodeURIComponent(replaceId)}`, {
             method: 'DELETE',
-          }).catch(() => {});
+          }).catch(() => { });
         }
         setSelectedPhotos((prev) =>
           prev.map((p) => (p.id === replaceId ? res.photo : p)),
@@ -406,11 +406,10 @@ export function BusinessVerificationPanel({
   return (
     <section
       aria-label="Business verification onboarding"
-      className={`border p-5 sm:p-6 space-y-5 ${
-        status === 'REJECTED'
+      className={`border p-5 sm:p-6 space-y-5 ${status === 'REJECTED'
           ? 'border-[#7A2E2E]/40 bg-[#F5F2EA]'
           : 'border-[#B86B49]/50 bg-[#F5F2EA]'
-      }`}
+        }`}
     >
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1.5">

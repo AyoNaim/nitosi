@@ -520,9 +520,9 @@ function AppShell() {
 
   const isMerchantSession = Boolean(
     isHydrated &&
-      authStatus === 'AUTHENTICATED' &&
-      user &&
-      (user.role === 'MERCHANT_OWNER' || user.role === 'MERCHANT_STAFF'),
+    authStatus === 'AUTHENTICATED' &&
+    user &&
+    (user.role === 'MERCHANT_OWNER' || user.role === 'MERCHANT_STAFF'),
   );
 
   const merchantAlerts = useMerchantOrderAlerts({
@@ -961,8 +961,8 @@ function AppShell() {
               route === 'privacy' ||
               route === 'terms' ||
               route === 'not-found') && (
-              <PublicInfoView topic={route} onNavigate={navigate} />
-            )}
+                <PublicInfoView topic={route} onNavigate={navigate} />
+              )}
 
             {(route === 'account' || route === 'wallet') && (
               <CustomerAccountView

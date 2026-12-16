@@ -492,11 +492,10 @@ export function CustomerAccountView({
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-4 py-2 text-xs font-medium transition-colors cursor-pointer ${
-              tab === t.id
+            className={`px-4 py-2 text-xs font-medium transition-colors cursor-pointer ${tab === t.id
                 ? 'bg-[#22221F] text-[#EDE9DF]'
                 : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
-            }`}
+              }`}
           >
             {t.label}
           </button>
@@ -564,11 +563,10 @@ export function CustomerAccountView({
 
                     {/* Friendly Consumer Tracking Hero Banner */}
                     <div
-                      className={`p-4 border space-y-1.5 ${
-                        heroStatus.isNear
+                      className={`p-4 border space-y-1.5 ${heroStatus.isNear
                           ? 'border-[#B86B49] bg-[#E8DFCE]'
                           : 'border-[#22221F]/12 bg-[#EDE9DF]'
-                      }`}
+                        }`}
                     >
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2">
@@ -733,9 +731,8 @@ export function CustomerAccountView({
                           </span>
                         </div>
                         <span
-                          className={`font-semibold ${
-                            ord.prescriptionVerified ? 'text-[#2C4A2B]' : 'text-[#8C4D30]'
-                          }`}
+                          className={`font-semibold ${ord.prescriptionVerified ? 'text-[#2C4A2B]' : 'text-[#8C4D30]'
+                            }`}
                         >
                           {ord.prescriptionVerified ? 'Pharmacist Verified' : 'Awaiting Pharmacist Check'}
                         </span>

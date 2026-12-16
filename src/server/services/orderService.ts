@@ -473,9 +473,9 @@ export async function createOrder(
       input.paymentProvider === 'WALLET'
         ? 'LIVE'
         : (() => {
-            const initialCred = inspectGatewayCredential(input.paymentProvider);
-            return canUseSandboxPaymentFallback() && !initialCred.configured ? 'SANDBOX' : 'LIVE';
-          })();
+          const initialCred = inspectGatewayCredential(input.paymentProvider);
+          return canUseSandboxPaymentFallback() && !initialCred.configured ? 'SANDBOX' : 'LIVE';
+        })();
 
     await tx.execute(
       `INSERT INTO payments (id, order_id, provider, reference, amount_kobo, currency, status, payment_mode, created_at, updated_at)

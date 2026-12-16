@@ -488,7 +488,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
         notify.warning(
           'Payment not completed yet',
           res.message ||
-            `Finish paying on ${pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} and verify again.`,
+          `Finish paying on ${pendingPayment.provider === 'FLUTTERWAVE' ? 'Flutterwave' : 'Paystack'} and verify again.`,
         );
       }
     } catch (err) {
@@ -967,9 +967,8 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
                       setFulfilmentMethod('DELIVERY');
                       setPreferredFulfilment('DELIVERY');
                     }}
-                    className={`min-h-[40px] cursor-pointer ${
-                      fulfilmentMethod === 'DELIVERY' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
-                    }`}
+                    className={`min-h-[40px] cursor-pointer ${fulfilmentMethod === 'DELIVERY' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
+                      }`}
                   >
                     Partner Delivery
                   </button>
@@ -979,9 +978,8 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
                       setFulfilmentMethod('COLLECTION');
                       setPreferredFulfilment('COLLECTION');
                     }}
-                    className={`min-h-[40px] cursor-pointer ${
-                      fulfilmentMethod === 'COLLECTION' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
-                    }`}
+                    className={`min-h-[40px] cursor-pointer ${fulfilmentMethod === 'COLLECTION' ? 'bg-[#22221F] text-[#EDE9DF]' : 'text-[#45443F]'
+                      }`}
                   >
                     In-Person Pickup
                   </button>
@@ -1139,8 +1137,8 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
                 (paymentProvider === 'WALLET' &&
                   Boolean(
                     walletOverview &&
-                      (walletOverview.wallet.status !== 'ACTIVE' ||
-                        walletOverview.wallet.availableBalanceKobo < totals.totalKobo),
+                    (walletOverview.wallet.status !== 'ACTIVE' ||
+                      walletOverview.wallet.availableBalanceKobo < totals.totalKobo),
                   ))
               }
               className="w-full min-h-[46px] bg-[#22221F] py-3.5 text-sm font-medium text-[#EDE9DF] hover:bg-[#B86B49] disabled:opacity-50 transition-colors cursor-pointer"

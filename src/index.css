@@ -23,12 +23,18 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  h1, h2, .font-editorial {
+  h1,
+  h2,
+  .font-editorial {
     font-family: var(--font-display);
     text-wrap: balance;
   }
 
-  button, a, input, select, textarea {
+  button,
+  a,
+  input,
+  select,
+  textarea {
     outline-offset: 2px;
   }
 
@@ -41,7 +47,10 @@
     html {
       scroll-behavior: auto;
     }
-    *, *::before, *::after {
+
+    *,
+    *::before,
+    *::after {
       animation-duration: 0.01ms !important;
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
@@ -76,10 +85,15 @@
 }
 
 @keyframes caret-blink {
-  0%, 70%, 100% {
+
+  0%,
+  70%,
+  100% {
     opacity: 1;
   }
-  20%, 50% {
+
+  20%,
+  50% {
     opacity: 0;
   }
 }

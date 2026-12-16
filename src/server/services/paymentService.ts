@@ -547,37 +547,37 @@ export async function initializeOrderPayment(
         const payload =
           provider === 'FLUTTERWAVE'
             ? {
-                tx_ref: paymentReference,
-                amount: Number((totalKobo / 100).toFixed(2)),
-                currency: 'NGN',
-                redirect_url: callbackUrl,
-                customer: {
-                  email: customerEmail,
-                  name: customer.fullName,
-                  phonenumber: customer.phone || '',
-                },
-                meta: {
-                  orderId: cleanOrderId,
-                  orderNumber: order.order_number,
-                  customerId: customer.id,
-                },
-                customizations: {
-                  title: 'Nítòsí Osogbo Order',
-                  description: `Order ${order.order_number}`,
-                },
-              }
-            : {
-                reference: paymentReference,
-                amount: totalKobo,
-                currency: 'NGN',
+              tx_ref: paymentReference,
+              amount: Number((totalKobo / 100).toFixed(2)),
+              currency: 'NGN',
+              redirect_url: callbackUrl,
+              customer: {
                 email: customerEmail,
-                callback_url: callbackUrl,
-                metadata: {
-                  orderId: cleanOrderId,
-                  orderNumber: order.order_number,
-                  customerId: customer.id,
-                },
-              };
+                name: customer.fullName,
+                phonenumber: customer.phone || '',
+              },
+              meta: {
+                orderId: cleanOrderId,
+                orderNumber: order.order_number,
+                customerId: customer.id,
+              },
+              customizations: {
+                title: 'Nítòsí Osogbo Order',
+                description: `Order ${order.order_number}`,
+              },
+            }
+            : {
+              reference: paymentReference,
+              amount: totalKobo,
+              currency: 'NGN',
+              email: customerEmail,
+              callback_url: callbackUrl,
+              metadata: {
+                orderId: cleanOrderId,
+                orderNumber: order.order_number,
+                customerId: customer.id,
+              },
+            };
 
         const resp = await fetchWithTimeout(
           fetchImpl,

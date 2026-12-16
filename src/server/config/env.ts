@@ -682,9 +682,9 @@ export function getPayVesselConfig(): PayVesselConfig {
   const rawIps = sanitizeEnvScalar(process.env.PAYVESSEL_TRUSTED_IPS);
   const trustedWebhookIps = rawIps
     ? rawIps
-        .split(',')
-        .map((ip) => ip.trim())
-        .filter(Boolean)
+      .split(',')
+      .map((ip) => ip.trim())
+      .filter(Boolean)
     : [...DEFAULT_PAYVESSEL_TRUSTED_IPS];
 
   return {

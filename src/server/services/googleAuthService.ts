@@ -80,12 +80,11 @@ export function logGoogleOAuthStartupDiagnostics(): void {
     const level = isProd ? console.warn : console.info;
     level(
       `[Nitosi Auth] Google Sign-In disabled cleanly: missing ${diag.missing.join(', ')}. ` +
-        'Configure both Web OAuth 2.0 credentials on the server and add /api/auth/google/callback to Google Cloud Console Authorized Redirect URIs.',
+      'Configure both Web OAuth 2.0 credentials on the server and add /api/auth/google/callback to Google Cloud Console Authorized Redirect URIs.',
     );
   } else {
     console.info(
-      `[Nitosi Auth] Google Sign-In configured (callback path: /api/auth/google/callback${
-        appUrl && appUrl !== 'MY_APP_URL' ? `, APP_URL: ${appUrl}` : ''
+      `[Nitosi Auth] Google Sign-In configured (callback path: /api/auth/google/callback${appUrl && appUrl !== 'MY_APP_URL' ? `, APP_URL: ${appUrl}` : ''
       }).`,
     );
   }
@@ -371,26 +370,26 @@ export async function createGoogleAuthUrl(params: {
 
 export type GoogleCallbackOutcome =
   | {
-      status: 'SUCCESS';
-      handoffCode: string;
-      intentId: string | null;
-      returnRoute: SafeReturnRoute;
-      flowMode: 'popup' | 'redirect';
-    }
+    status: 'SUCCESS';
+    handoffCode: string;
+    intentId: string | null;
+    returnRoute: SafeReturnRoute;
+    flowMode: 'popup' | 'redirect';
+  }
   | {
-      status: 'CANCELLED';
-      intentId: string | null;
-      returnRoute: SafeReturnRoute;
-      flowMode: 'popup' | 'redirect';
-      message: string;
-    }
+    status: 'CANCELLED';
+    intentId: string | null;
+    returnRoute: SafeReturnRoute;
+    flowMode: 'popup' | 'redirect';
+    message: string;
+  }
   | {
-      status: 'ERROR';
-      intentId: string | null;
-      returnRoute: SafeReturnRoute;
-      flowMode: 'popup' | 'redirect';
-      message: string;
-    };
+    status: 'ERROR';
+    intentId: string | null;
+    returnRoute: SafeReturnRoute;
+    flowMode: 'popup' | 'redirect';
+    message: string;
+  };
 
 export async function handleGoogleCallback(
   query: { code?: string; state?: string; error?: string },

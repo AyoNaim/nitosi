@@ -889,7 +889,7 @@ describe('Principal Directive: Account Exclusivity, Verification & Automatic Dis
     };
 
     const observer1 = new InfiniteQueryObserver(qc, allQueryOptions);
-    const unsub1 = observer1.subscribe(() => {});
+    const unsub1 = observer1.subscribe(() => { });
 
     // Step 6 & 7: Open business discovery -> 5 items, newest approved business is on Page 1
     const firstPageData = await qc.fetchInfiniteQuery(allQueryOptions);
