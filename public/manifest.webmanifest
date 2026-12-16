@@ -1,0 +1,37 @@
+{
+  "name": "Nítòsí — Osogbo Local Commerce & Pharmacy Discovery",
+  "short_name": "Nítòsí",
+  "description": "Find what you need, close by. Verified pharmacy discovery, eligible healthcare orders, availability enquiries, and local kitchens in Osogbo.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#EDE9DF",
+  "theme_color": "#22221F",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

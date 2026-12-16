@@ -1,0 +1,20 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/index.mjs": {
+      "includeFiles": "api/_index.html"
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api" },
+    { "source": "/api", "destination": "/api" },
+    { "source": "/sitemap.xml", "destination": "/api" },
+    { "source": "/robots.txt", "destination": "/api" },
+    {
+      "source": "/((?!api/|assets/|images/|maplibre-gl-worker\\.mjs|manifest\\.webmanifest|sw\\.js|workbox-.*\\.js|pwa-.*\\.png|apple-touch-icon\\.png|favicon\\.ico|favicon\\.svg).*)",
+      "destination": "/api"
+    }
+  ]
+}
