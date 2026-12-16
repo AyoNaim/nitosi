@@ -94,7 +94,7 @@ export function EmailOtpVerificationCard({
         </div>
         <p className="text-xs text-[#45443F] leading-relaxed">
           We sent a 6-digit confirmation code to <strong className="text-[#22221F] font-mono">{email}</strong>
-          {roleLabel ? ` for your ${roleLabel}` : ''}. Enter or paste the code below — it expires in 10 minutes.
+          {roleLabel ? ` for your ${roleLabel}` : ''}. Enter or paste the code below - it expires in 10 minutes.
         </p>
       </div>
 
@@ -285,7 +285,7 @@ export function PasswordResetFlow({
         ? 'Too short (min. 8 characters)'
         : newPassword.length >= 12 && /[0-9]/.test(newPassword)
           ? 'Strong password'
-          : 'Acceptable — adding numbers or extra length improves security';
+          : 'Acceptable - adding numbers or extra length improves security';
 
   return (
     <div className="space-y-4">

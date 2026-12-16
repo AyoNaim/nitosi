@@ -196,7 +196,7 @@ export function DirectoryView({ initialType = 'ALL', onSelectBusiness }: Directo
               >
                 <ProgressiveImage
                   src={biz.heroImageUrl}
-                  alt={`${biz.name} — ${biz.categoryLabel} in ${biz.area}, Osogbo`}
+                  alt={`${biz.name} - ${biz.categoryLabel} in ${biz.area}, Osogbo`}
                   aspectClass="aspect-[4/3]"
                 />
                 <div className="flex flex-1 flex-col justify-between p-5 space-y-4">

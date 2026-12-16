@@ -264,7 +264,7 @@ export interface PublicStaticPageSeo {
 export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   '/': {
     path: '/',
-    title: 'Nítòsí — Verified Pharmacies, Food & Local Delivery in Osogbo',
+    title: 'Nítòsí - Verified Pharmacies, Food & Local Delivery in Osogbo',
     description:
       'Discover verified pharmacies, fresh local kitchens, and neighbourhood merchants across Osogbo. Confirm medicine availability safely, order meals online, and track riders live.',
     h1: 'Find what you need in Osogbo, verified and delivered.',
@@ -272,7 +272,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/pharmacies': {
     path: '/pharmacies',
-    title: 'Verified Pharmacies in Osogbo — Stock Checks & Eligible Delivery | Nítòsí',
+    title: 'Verified Pharmacies in Osogbo - Stock Checks & Eligible Delivery | Nítòsí',
     description:
       'Browse PCN-checked pharmacies across Oke-Fia, Olaiya, and wider Osogbo. Confirm medicine availability with licensed pharmacists and order eligible wellness essentials.',
     h1: 'Verified pharmacies across Osogbo',
@@ -280,7 +280,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/restaurants': {
     path: '/restaurants',
-    title: 'Osogbo Restaurants & Local Kitchens — Order Online | Nítòsí',
+    title: 'Osogbo Restaurants & Local Kitchens - Order Online | Nítòsí',
     description:
       'Order fresh Jollof, pounded yam, suya, Ofada rice, and local drinks from verified Osogbo kitchens with transparent pricing and live rider tracking.',
     h1: 'Curated kitchens and local food in Osogbo',
@@ -296,7 +296,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/osogbo/food-delivery': {
     path: '/osogbo/food-delivery',
-    title: 'Food Delivery in Osogbo — Order Meals Online from Local Kitchens | Nítòsí',
+    title: 'Food Delivery in Osogbo - Order Meals Online from Local Kitchens | Nítòsí',
     description:
       'Order hot local meals, swallows, grilled suya, and drinks across Oke-Fia, Olaiya, Dada Estate, Alekuwodo, and Lameco in Osogbo with Paystack and Flutterwave.',
     h1: 'Food delivery across Osogbo neighbourhoods',
@@ -304,7 +304,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/osogbo/pharmacy-delivery': {
     path: '/osogbo/pharmacy-delivery',
-    title: 'Pharmacy Availability & Delivery in Osogbo — Verified Dispensaries | Nítòsí',
+    title: 'Pharmacy Availability & Delivery in Osogbo - Verified Dispensaries | Nítòsí',
     description:
       'Check stock with verified Osogbo pharmacies, order eligible over-the-counter essentials, and coordinate safe prescription collection or local delivery on Nítòsí.',
     h1: 'Verified pharmacy access & stock checks in Osogbo',
@@ -320,7 +320,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/about': {
     path: '/about',
-    title: 'About Nítòsí — Neighbourhood Commerce & Pharmacy Verification in Osogbo',
+    title: 'About Nítòsí - Neighbourhood Commerce & Pharmacy Verification in Osogbo',
     description:
       'Learn how Nítòsí connects households in Osogbo, Osun State with verified community pharmacies, local kitchens, and structured rider dispatch.',
     h1: 'About Nítòsí',
@@ -328,7 +328,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/contact': {
     path: '/contact',
-    title: 'Contact Nítòsí Osogbo — Customer Support & Merchant Onboarding',
+    title: 'Contact Nítòsí Osogbo - Customer Support & Merchant Onboarding',
     description:
       'Reach Nítòsí customer support, dispatch operations at our Oke-Fia hub in Osogbo, or register your verified pharmacy or restaurant.',
     h1: 'Contact Nítòsí Osogbo',
@@ -336,7 +336,7 @@ export const PUBLIC_STATIC_PAGE_SEO: Record<string, PublicStaticPageSeo> = {
   },
   '/help': {
     path: '/help',
-    title: 'Help & Ordering Guide — Delivery, Pharmacy Enquiries & USSD | Nítòsí',
+    title: 'Help & Ordering Guide - Delivery, Pharmacy Enquiries & USSD | Nítòsí',
     description:
       'Step-by-step guidance on placing food orders, submitting pharmacy stock enquiries, paying via Paystack, Flutterwave, or USSD, and tracking Osogbo riders.',
     h1: 'How ordering & pharmacy checks work on Nítòsí',
@@ -522,15 +522,15 @@ export function buildCollectionPageSchema(
     isPartOf: { '@id': `${canonicalOrigin}/#website` },
     mainEntity: opts.businesses
       ? {
-          '@type': 'ItemList',
-          numberOfItems: opts.businesses.length,
-          itemListElement: opts.businesses.slice(0, 20).map((b, idx) => ({
-            '@type': 'ListItem',
-            position: idx + 1,
-            name: b.name,
-            url: buildCanonicalUrl(canonicalOrigin, `/business/${encodeURIComponent(b.slug)}`),
-          })),
-        }
+        '@type': 'ItemList',
+        numberOfItems: opts.businesses.length,
+        itemListElement: opts.businesses.slice(0, 20).map((b, idx) => ({
+          '@type': 'ListItem',
+          position: idx + 1,
+          name: b.name,
+          url: buildCanonicalUrl(canonicalOrigin, `/business/${encodeURIComponent(b.slug)}`),
+        })),
+      }
       : undefined,
   };
 }
@@ -568,13 +568,13 @@ export function buildBusinessDetailSchemas(
   const openingHoursSpecification =
     business.hoursVerified && business.hours.length > 0
       ? business.hours
-          .filter((h) => !h.isClosed)
-          .map((h) => ({
-            '@type': 'OpeningHoursSpecification',
-            dayOfWeek: `https://schema.org/${SCHEMA_DAY_NAMES[h.dayOfWeek] || 'Monday'}`,
-            opens: h.openTime,
-            closes: h.closeTime,
-          }))
+        .filter((h) => !h.isClosed)
+        .map((h) => ({
+          '@type': 'OpeningHoursSpecification',
+          dayOfWeek: `https://schema.org/${SCHEMA_DAY_NAMES[h.dayOfWeek] || 'Monday'}`,
+          opens: h.openTime,
+          closes: h.closeTime,
+        }))
       : undefined;
 
   const businessNode: Record<string, unknown> = {
@@ -599,10 +599,10 @@ export function buildBusinessDetailSchemas(
     geo:
       Number.isFinite(business.latitude) && Number.isFinite(business.longitude)
         ? {
-            '@type': 'GeoCoordinates',
-            latitude: business.latitude,
-            longitude: business.longitude,
-          }
+          '@type': 'GeoCoordinates',
+          latitude: business.latitude,
+          longitude: business.longitude,
+        }
         : undefined,
     openingHoursSpecification,
     areaServed: {

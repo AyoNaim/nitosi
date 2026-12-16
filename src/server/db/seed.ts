@@ -480,7 +480,7 @@ export async function seedInitialData(executor?: DbExecutor): Promise<void> {
       'Tramadol 50mg Capsules',
       'Restricted Schedule',
       'Tramadol Hydrochloride',
-      'Controlled opioid analgesic — strictly excluded from online commerce under Nigerian regulations.',
+      'Controlled opioid analgesic - strictly excluded from online commerce under Nigerian regulations.',
       '/images/prod_tramadol_restricted.jpg',
       'Blister of 10 Capsules',
       'Controlled Substances',
@@ -883,7 +883,7 @@ async function ensureUpgradeDemoRecords(db: DbExecutor): Promise<void> {
         indicative_price_kobo, stock_quantity, last_confirmed_at, notes, created_at, updated_at
       ) VALUES (
         $1, $2, 'Tramadol 50mg Capsules', 'Restricted Schedule', 'Tramadol Hydrochloride',
-        'Controlled opioid analgesic — strictly excluded from online commerce under Nigerian regulations.',
+        'Controlled opioid analgesic - strictly excluded from online commerce under Nigerian regulations.',
         '/images/prod_tramadol_restricted.jpg',
         'Blister of 10 Capsules', 'Controlled Substances', TRUE, TRUE,
         'PROHIBITED_CONTROLLED', 'PAUSED', 'UNAVAILABLE', NULL, 0, $3,

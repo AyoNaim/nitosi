@@ -18,9 +18,9 @@ export function formatNairaFromKobo(kobo: number | null | undefined): string {
 }
 
 export function formatWatTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
+  if (Number.isNaN(date.getTime())) return '-';
   return date.toLocaleString('en-NG', {
     timeZone: 'Africa/Lagos',
     month: 'short',
@@ -61,7 +61,7 @@ export function describeConfidence(c: AvailabilityConfidence): {
     default:
       return {
         label: 'Unverified availability',
-        helper: 'Never assumed in stock — confirm first',
+        helper: 'Never assumed in stock - confirm first',
         toneClass: 'text-[#45443F]',
       };
   }
@@ -79,7 +79,7 @@ export function describeRegulatoryClassification(
   if (classification === 'PROHIBITED_CONTROLLED') {
     return {
       label: 'Restricted / Controlled',
-      helper: 'Controlled substance — blocked from online checkout by safety policy.',
+      helper: 'Controlled substance - blocked from online checkout by safety policy.',
       toneClass: 'text-[#7A2E2E]',
       orderable: false,
     };
@@ -243,8 +243,8 @@ export function getConsumerDeliveryHeadline(order: OrderRecord): {
     return {
       headline:
         order.paymentStatus === 'INITIALIZED'
-          ? 'Payment session started — complete checkout'
-          : 'Order saved — awaiting payment',
+          ? 'Payment session started - complete checkout'
+          : 'Order saved - awaiting payment',
       subtitle:
         order.paymentStatus === 'INITIALIZED'
           ? `Finish paying with ${providerLabel} or verify payment below so ${order.businessName} can receive your order.`
@@ -256,7 +256,7 @@ export function getConsumerDeliveryHeadline(order: OrderRecord): {
   switch (order.status) {
     case 'PENDING':
       return {
-        headline: 'Order placed — payment confirmed',
+        headline: 'Order placed - payment confirmed',
         subtitle: `${order.businessName} has received your order and is reviewing it now.`,
         isNear: false,
       };

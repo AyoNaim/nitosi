@@ -190,7 +190,7 @@ export async function sendEmailVerificationOtp(params: {
     intro: `Enter the 6-digit code below to finish setting up your ${params.accountTypeLabel} on Nítòsí Osogbo.`,
     code: params.code,
     expiresMinutes: params.expiresMinutes,
-    securityNote: 'Never share this code with anyone — Nítòsí staff or riders will never ask for it.',
+    securityNote: 'Never share this code with anyone - Nítòsí staff or riders will never ask for it.',
     footerNote: 'If you did not create a Nítòsí account, you can safely ignore this message.',
   });
 
@@ -232,7 +232,7 @@ export async function sendPasswordResetOtp(params: {
   await dispatchOutboundEmail(
     {
       to: params.to,
-      subject: `Reset your Nítòsí password — ${params.code}`,
+      subject: `Reset your Nítòsí password - ${params.code}`,
       html,
       text,
       purpose: 'PASSWORD_RESET',

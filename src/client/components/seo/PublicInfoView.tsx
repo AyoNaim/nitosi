@@ -30,13 +30,13 @@ export function PublicInfoView({ topic, onNavigate }: PublicInfoViewProps) {
   const meta =
     topic === 'not-found'
       ? {
-          path: '/404',
-          title: 'Page Not Found (404) | Nítòsí',
-          description:
-            'The requested page could not be found on Nítòsí. Browse verified Osogbo pharmacies, local kitchens, and customer guides.',
-          h1: 'We could not find that page.',
-          eyebrow: '404 · Page Not Found',
-        }
+        path: '/404',
+        title: 'Page Not Found (404) | Nítòsí',
+        description:
+          'The requested page could not be found on Nítòsí. Browse verified Osogbo pharmacies, local kitchens, and customer guides.',
+        h1: 'We could not find that page.',
+        eyebrow: '404 · Page Not Found',
+      }
       : PUBLIC_STATIC_PAGE_SEO[path];
 
   const schemas = useMemo(() => {
@@ -88,13 +88,13 @@ export function PublicInfoView({ topic, onNavigate }: PublicInfoViewProps) {
             <h2 className="font-editorial text-3xl text-[#22221F]">Built specifically for Osogbo</h2>
             <p>
               Nítòsí is a local discovery, pharmacy verification, and neighbourhood delivery coordination
-              platform serving households across Osogbo, Osun State—including Oke-Fia, Olaiya, Oja Oba,
+              platform serving households across Osogbo, Osun State-including Oke-Fia, Olaiya, Oja Oba,
               Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.
             </p>
             <p>
               Instead of listing unverified sellers, Nítòsí screens pharmacies, kitchens, and local shops
-              using physical storefront photographs, street landmarks, verified operating hours, and—for
-              pharmacies—Pharmacy Council of Nigeria (PCN) premises references.
+              using physical storefront photographs, street landmarks, verified operating hours, and-for
+              pharmacies-Pharmacy Council of Nigeria (PCN) premises references.
             </p>
           </section>
           <section className="space-y-3 border-t border-[#22221F]/12 pt-6">

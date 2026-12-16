@@ -546,7 +546,7 @@ authRouter.post(
 
     res.json({
       ok: true,
-      message: 'Your password has been updated. All previous sessions have been signed out — sign in with your new password.',
+      message: 'Your password has been updated. All previous sessions have been signed out - sign in with your new password.',
     });
   }),
 );

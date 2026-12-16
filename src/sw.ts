@@ -57,7 +57,7 @@ self.addEventListener('push', (event) => {
     }
   }
 
-  const title = payload.title || 'New Order Alert — Nítòsí';
+  const title = payload.title || 'New Order Alert - Nítòsí';
   const body = payload.body || 'Open your Nítòsí Business Portal to inspect and fulfil this order.';
   const targetUrl = payload.url || '/?view=merchant';
 

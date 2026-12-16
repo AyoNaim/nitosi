@@ -547,8 +547,8 @@ export function AdminOperationsView() {
             })
           }
           className={`px-4 py-2 text-xs font-medium shrink-0 cursor-pointer ${checkoutEnabled
-              ? 'border border-[#7A2E2E] text-[#7A2E2E] hover:bg-[#7A2E2E] hover:text-[#EDE9DF]'
-              : 'bg-[#2C4A2B] text-[#EDE9DF]'
+            ? 'border border-[#7A2E2E] text-[#7A2E2E] hover:bg-[#7A2E2E] hover:text-[#EDE9DF]'
+            : 'bg-[#2C4A2B] text-[#EDE9DF]'
             }`}
         >
           {checkoutEnabled ? 'Disable Online Checkout' : 'Enable Pharmacy Checkout'}
@@ -605,8 +605,8 @@ export function AdminOperationsView() {
             type="button"
             onClick={() => setTab(t.id)}
             className={`px-3.5 py-2 text-xs font-medium cursor-pointer ${tab === t.id
-                ? 'bg-[#22221F] text-[#EDE9DF]'
-                : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F]'
+              ? 'bg-[#22221F] text-[#EDE9DF]'
+              : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F]'
               }`}
           >
             {t.label}
@@ -693,7 +693,7 @@ export function AdminOperationsView() {
                             onClick={() =>
                               setInspectPhoto({
                                 id: photo.id,
-                                alt: `${biz.name} — ${photo.originalFilename}`,
+                                alt: `${biz.name} - ${photo.originalFilename}`,
                               })
                             }
                             className="group relative border border-[#22221F]/20 hover:border-[#B86B49] cursor-pointer"
@@ -807,8 +807,8 @@ export function AdminOperationsView() {
                 type="button"
                 onClick={() => setProductFilter('ALL')}
                 className={`px-3 py-1.5 cursor-pointer ${productFilter === 'ALL'
-                    ? 'bg-[#22221F] text-[#EDE9DF]'
-                    : 'border border-[#22221F]/20 bg-[#F5F2EA]'
+                  ? 'bg-[#22221F] text-[#EDE9DF]'
+                  : 'border border-[#22221F]/20 bg-[#F5F2EA]'
                   }`}
               >
                 All ({overview.pharmacyProducts.length})
@@ -817,8 +817,8 @@ export function AdminOperationsView() {
                 type="button"
                 onClick={() => setProductFilter('PENDING')}
                 className={`px-3 py-1.5 cursor-pointer ${productFilter === 'PENDING'
-                    ? 'bg-[#B86B49] text-[#EDE9DF]'
-                    : 'border border-[#22221F]/20 bg-[#F5F2EA]'
+                  ? 'bg-[#B86B49] text-[#EDE9DF]'
+                  : 'border border-[#22221F]/20 bg-[#F5F2EA]'
                   }`}
               >
                 Needs Review ({pendingProductsCount})
@@ -965,8 +965,8 @@ export function AdminOperationsView() {
                       })
                     }
                     className={`px-3.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-40 ${art.status === 'PUBLISHED'
-                        ? 'border border-[#8C4D30] text-[#8C4D30] hover:bg-[#8C4D30] hover:text-[#EDE9DF]'
-                        : 'bg-[#2C4A2B] text-[#EDE9DF]'
+                      ? 'border border-[#8C4D30] text-[#8C4D30] hover:bg-[#8C4D30] hover:text-[#EDE9DF]'
+                      : 'bg-[#2C4A2B] text-[#EDE9DF]'
                       }`}
                   >
                     {art.status === 'PUBLISHED' ? 'Move to Draft' : 'Publish Guide'}

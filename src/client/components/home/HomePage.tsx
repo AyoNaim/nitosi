@@ -447,7 +447,7 @@ export function HomePage({
                 >
                   <ProgressiveImage
                     src={pharm.heroImageUrl}
-                    alt={`${pharm.name} — verified pharmacy in ${pharm.area}, Osogbo`}
+                    alt={`${pharm.name} - verified pharmacy in ${pharm.area}, Osogbo`}
                     aspectClass="aspect-[4/3]"
                   />
                   <div className="flex flex-1 flex-col justify-between p-5 space-y-4">
@@ -528,7 +528,7 @@ export function HomePage({
                 <article key={biz.id} className="flex flex-col border border-[#22221F]/12 bg-[#F5F2EA]">
                   <ProgressiveImage
                     src={biz.heroImageUrl}
-                    alt={`${biz.name} — ${biz.categoryLabel} in ${biz.area}, Osogbo`}
+                    alt={`${biz.name} - ${biz.categoryLabel} in ${biz.area}, Osogbo`}
                     aspectClass="aspect-[4/3]"
                   />
                   <div className="flex flex-1 flex-col justify-between p-5 space-y-4">
@@ -701,7 +701,7 @@ export function HomePage({
         </div>
       </section>
 
-      {/* Section 5: Obsidian Contrast Band — Partner Onboarding */}
+      {/* Section 5: Obsidian Contrast Band - Partner Onboarding */}
       <section className="bg-[#22221F] text-[#EDE9DF]">
         <div className="mx-auto max-w-[1280px] px-5 py-16 sm:px-8 lg:py-20">
           <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-center">

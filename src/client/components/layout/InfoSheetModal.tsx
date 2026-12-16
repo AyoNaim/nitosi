@@ -15,7 +15,7 @@ const TOPIC_CONTENT: Record<
     title: 'About Nítòsí',
     subtitle: 'Right nearby in Osogbo, Osun State',
     paragraphs: [
-      'Nítòsí means "nearby" in Yoruba — built to connect residents across Oke-Fia, Olaiya, Dada Estate, Lameco, and Alekuwodo with verified pharmacies and trusted neighbourhood kitchens.',
+      'Nítòsí means "nearby" in Yoruba - built to connect residents across Oke-Fia, Olaiya, Dada Estate, Lameco, and Alekuwodo with verified pharmacies and trusted neighbourhood kitchens.',
       'Whether you need an eligible wellness product delivered to your gate, want a pharmacist to confirm medicine availability before making a trip, or want fresh local food brought to your door, Nítòsí keeps every step transparent.',
     ],
   },

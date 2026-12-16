@@ -458,11 +458,11 @@ export async function createOrder(
 
     const initialNote = isPharmacy
       ? requiresPrescriptionValidation
-        ? 'Pharmacy order submitted — awaiting payment & pharmacist prescription verification.'
+        ? 'Pharmacy order submitted - awaiting payment & pharmacist prescription verification.'
         : requiresPharmacistConfirmation
-          ? 'Pharmacy order submitted — awaiting payment & pharmacist shelf confirmation.'
-          : 'Pharmacy order submitted — awaiting payment verification.'
-      : 'Order placed — awaiting payment verification.';
+          ? 'Pharmacy order submitted - awaiting payment & pharmacist shelf confirmation.'
+          : 'Pharmacy order submitted - awaiting payment verification.'
+      : 'Order placed - awaiting payment verification.';
 
     await tx.execute(
       'INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
@@ -846,7 +846,7 @@ export async function advanceEligibleOrderPostPayment(
           crypto.randomUUID(),
           order.id,
           nextStatus,
-          `Your order wà nítòsí! Payment confirmed — order entered dispatch queue for ${order.business_name}.`,
+          `Your order wà nítòsí! Payment confirmed - order entered dispatch queue for ${order.business_name}.`,
           'Nítòsí Dispatch Automation',
           nowIso,
         ],
@@ -877,7 +877,7 @@ export async function advanceEligibleOrderPostPayment(
         crypto.randomUUID(),
         order.id,
         collectionStatus,
-        `Your order wà nítòsí! Payment confirmed — ${order.business_name} is preparing your collection order.`,
+        `Your order wà nítòsí! Payment confirmed - ${order.business_name} is preparing your collection order.`,
         'Nítòsí Order Automation',
         nowIso,
       ],

@@ -184,7 +184,7 @@ export function AuthPanel({
           email: data.email,
           roleLabel: 'customer account',
           resendCooldownSeconds: data.resendCooldownSeconds,
-          successMessage: 'Email verified — your customer account is ready.',
+          successMessage: 'Email verified - your customer account is ready.',
           eventType: 'sign_up',
         });
         notify.info('Check your inbox', `We sent a 6-digit verification code to ${data.email}.`);
@@ -226,12 +226,12 @@ export function AuthPanel({
           email: data.email,
           roleLabel: 'business account',
           resendCooldownSeconds: data.resendCooldownSeconds,
-          successMessage: 'Email verified — complete verification on your business dashboard.',
+          successMessage: 'Email verified - complete verification on your business dashboard.',
           eventType: 'sign_up',
         });
         notify.info('Check your business email', `We sent a 6-digit verification code to ${data.email}.`);
       } else if ('token' in data) {
-        finishAuth(data, 'Business account created — complete verification on your dashboard', 'sign_up');
+        finishAuth(data, 'Business account created - complete verification on your dashboard', 'sign_up');
       }
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Business registration failed.');

@@ -111,7 +111,7 @@ function renderBusinessSummaryListHtml(businesses: BusinessSummary[]): string {
     .slice(0, 12)
     .map(
       (b) =>
-        `<li><a href="/business/${encodeURIComponent(b.slug)}">${escapeHtml(b.name)}</a> — ${escapeHtml(b.categoryLabel)} in ${escapeHtml(b.area)}, Osogbo (${escapeHtml(b.address)})</li>`,
+        `<li><a href="/business/${encodeURIComponent(b.slug)}">${escapeHtml(b.name)}</a> - ${escapeHtml(b.categoryLabel)} in ${escapeHtml(b.area)}, Osogbo (${escapeHtml(b.address)})</li>`,
     )
     .join('')}</ul>`;
 }
@@ -286,18 +286,18 @@ async function resolveSeoPagePayload(pathname: string, canonicalOrigin: string):
           ? 'Restaurant & Kitchen'
           : 'Local Business';
 
-    const title = `${business.name} — ${typeLabel} in ${business.area}, Osogbo | Nítòsí`;
+    const title = `${business.name} - ${typeLabel} in ${business.area}, Osogbo | Nítòsí`;
     const description =
       business.description?.trim() ||
       `${business.name} in ${business.area}, Osogbo (${business.address}). View verified opening hours, products, and local delivery options on Nítòsí.`;
 
     const itemsSummaryHtml =
       business.type === 'RESTAURANT'
-        ? `<ul>${menuItems.map((m) => `<li>${escapeHtml(m.name)} — ₦${(m.priceKobo / 100).toLocaleString()}</li>`).join('')}</ul>`
+        ? `<ul>${menuItems.map((m) => `<li>${escapeHtml(m.name)} - ₦${(m.priceKobo / 100).toLocaleString()}</li>`).join('')}</ul>`
         : `<ul>${pharmacyProducts
-            .filter((p) => p.listingStatus === 'ACTIVE')
-            .map((p) => `<li>${escapeHtml(p.name)} (${escapeHtml(p.strengthOrPack)})</li>`)
-            .join('')}</ul>`;
+          .filter((p) => p.listingStatus === 'ACTIVE')
+          .map((p) => `<li>${escapeHtml(p.name)} (${escapeHtml(p.strengthOrPack)})</li>`)
+          .join('')}</ul>`;
 
     return {
       statusCode: 200,
@@ -309,10 +309,10 @@ async function resolveSeoPagePayload(pathname: string, canonicalOrigin: string):
       ogImagePath: business.heroImageUrl || NITOSI_DEFAULT_OG_IMAGE,
       schemas: isVerified
         ? buildBusinessDetailSchemas(canonicalOrigin, {
-            business,
-            menuItems,
-            pharmacyProducts,
-          })
+          business,
+          menuItems,
+          pharmacyProducts,
+        })
         : [],
       ssrHeadline: business.name,
       ssrBodyHtml: `<main>
@@ -335,29 +335,29 @@ async function resolveSeoPagePayload(pathname: string, canonicalOrigin: string):
     });
     const faqs = isFood
       ? [
-          {
-            question: 'How fast is food delivery in Osogbo on Nítòsí?',
-            answer:
-              'Once the kitchen prepares your meal, Osogbo dispatch riders typically complete deliveries within 20 to 40 minutes depending on your neighbourhood.',
-          },
-          {
-            question: 'Which Osogbo neighbourhoods are supported for meal delivery?',
-            answer:
-              'Coverage includes Oke-Fia, Olaiya, Oja Oba, Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.',
-          },
-        ]
+        {
+          question: 'How fast is food delivery in Osogbo on Nítòsí?',
+          answer:
+            'Once the kitchen prepares your meal, Osogbo dispatch riders typically complete deliveries within 20 to 40 minutes depending on your neighbourhood.',
+        },
+        {
+          question: 'Which Osogbo neighbourhoods are supported for meal delivery?',
+          answer:
+            'Coverage includes Oke-Fia, Olaiya, Oja Oba, Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.',
+        },
+      ]
       : [
-          {
-            question: 'How does Nítòsí verify pharmacies in Osogbo?',
-            answer:
-              'Pharmacies submit physical premises photographs, PCN registration details, and superintendent pharmacist oversight before receiving verified public listing status.',
-          },
-          {
-            question: 'Can I confirm if a medicine is in stock before paying?',
-            answer:
-              'Yes. Submit an availability enquiry to the verified pharmacy and receive stock confirmation before scheduling collection or eligible local delivery.',
-          },
-        ];
+        {
+          question: 'How does Nítòsí verify pharmacies in Osogbo?',
+          answer:
+            'Pharmacies submit physical premises photographs, PCN registration details, and superintendent pharmacist oversight before receiving verified public listing status.',
+        },
+        {
+          question: 'Can I confirm if a medicine is in stock before paying?',
+          answer:
+            'Yes. Submit an availability enquiry to the verified pharmacy and receive stock confirmation before scheduling collection or eligible local delivery.',
+        },
+      ];
 
     const faqSchema = buildFaqSchema(faqs);
     return {
@@ -478,7 +478,7 @@ async function resolveSeoPagePayload(pathname: string, canonicalOrigin: string):
       ssrBodyHtml: `<main>
         <h1>${escapeHtml(meta.h1)}</h1>
         <p>${escapeHtml(meta.description)}</p>
-        <ul>${articles.map((a) => `<li><a href="/guides/${encodeURIComponent(a.slug)}">${escapeHtml(a.title)}</a> — ${escapeHtml(a.excerpt)}</li>`).join('')}</ul>
+        <ul>${articles.map((a) => `<li><a href="/guides/${encodeURIComponent(a.slug)}">${escapeHtml(a.title)}</a> - ${escapeHtml(a.excerpt)}</li>`).join('')}</ul>
         ${renderFooterLinksHtml()}
       </main>`,
     };
@@ -506,10 +506,9 @@ async function resolveSeoPagePayload(pathname: string, canonicalOrigin: string):
     const articleHtml = article.sections
       .map(
         (sec) =>
-          `<section><h2>${escapeHtml(sec.heading)}</h2>${sec.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')}${
-            sec.bullets && sec.bullets.length > 0
-              ? `<ul>${sec.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`
-              : ''
+          `<section><h2>${escapeHtml(sec.heading)}</h2>${sec.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')}${sec.bullets && sec.bullets.length > 0
+            ? `<ul>${sec.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`
+            : ''
           }</section>`,
       )
       .join('');

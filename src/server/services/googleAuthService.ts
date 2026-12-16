@@ -41,7 +41,7 @@ export function getGoogleOAuthDiagnostics(): {
   if (!clientId || clientId === 'MY_GOOGLE_CLIENT_ID') {
     missing.push('GOOGLE_CLIENT_ID');
   } else if (!clientId.endsWith('.apps.googleusercontent.com')) {
-    warnings.push('GOOGLE_CLIENT_ID does not end with .apps.googleusercontent.com — verify Web application client ID.');
+    warnings.push('GOOGLE_CLIENT_ID does not end with .apps.googleusercontent.com - verify Web application client ID.');
   }
 
   if (!clientSecret || clientSecret === 'MY_GOOGLE_CLIENT_SECRET') {
@@ -49,7 +49,7 @@ export function getGoogleOAuthDiagnostics(): {
   }
 
   if (process.env.VITE_GOOGLE_CLIENT_SECRET) {
-    warnings.push('Remove VITE_GOOGLE_CLIENT_SECRET immediately — OAuth secrets must remain strictly server-side.');
+    warnings.push('Remove VITE_GOOGLE_CLIENT_SECRET immediately - OAuth secrets must remain strictly server-side.');
   }
 
   return {

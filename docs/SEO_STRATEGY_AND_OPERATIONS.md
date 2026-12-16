@@ -1,4 +1,4 @@
-# Nítòsí (`https://nitosi.ng`) — SEO Strategy, Technical Architecture & Growth Operations
+# Nítòsí (`https://nitosi.ng`) - SEO Strategy, Technical Architecture & Growth Operations
 
 **Active Service Geography:** Osogbo, Osun State, Nigeria (`Oke-Fia`, `Olaiya`, `Oja Oba`, `Alekuwodo`, `Dada Estate`, `Ring Road / Lameco`, `Osunjela`).
 **Operations Support:** Oke-Fia Operations Hub, Osogbo, Osun State · `support@nitosi.ng` · `+234 800 648 6740`.
@@ -31,9 +31,9 @@
 | `/about`, `/contact`, `/help`, `/privacy`, `/terms` | Allowed | `index, follow` | Included (`0.4`–`0.6`) | `200` SSR HTML |
 | `/search`, `/login`, `/register`, `/register-merchant`, `/architecture` | Allowed (so bots read `noindex`) | `X-Robots-Tag: noindex, nofollow` + `<meta name="robots">` | Excluded | `200` (with strict `noindex`) |
 | `/account`, `/merchant`, `/merchant/verify`, `/merchant-verify`, `/admin`, `/dispatch`, `/api/`, `/ws/` | `Disallow` | `X-Robots-Tag: noindex, nofollow` + auth gating on APIs | Excluded | Auth-protected or SSR shell with `noindex` |
-| Trailing slashes (`/pharmacies/`) | Allowed | — | Canonical without slash | `301` redirect to normalized path |
-| `www.nitosi.ng` (when `ENFORCE_CANONICAL_HOST=true`) | — | — | Canonical apex (`https://nitosi.ng`) | `301` permanent redirect to apex |
-| Nonexistent URLs (`/unknown-page`) | — | `noindex, nofollow` | Excluded | Real HTTP `404` (no soft-404 home fallback) |
+| Trailing slashes (`/pharmacies/`) | Allowed | - | Canonical without slash | `301` redirect to normalized path |
+| `www.nitosi.ng` (when `ENFORCE_CANONICAL_HOST=true`) | - | - | Canonical apex (`https://nitosi.ng`) | `301` permanent redirect to apex |
+| Nonexistent URLs (`/unknown-page`) | - | `noindex, nofollow` | Excluded | Real HTTP `404` (no soft-404 home fallback) |
 
 ---
 

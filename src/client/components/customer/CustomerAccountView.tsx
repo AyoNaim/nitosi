@@ -493,8 +493,8 @@ export function CustomerAccountView({
             type="button"
             onClick={() => setTab(t.id)}
             className={`px-4 py-2 text-xs font-medium transition-colors cursor-pointer ${tab === t.id
-                ? 'bg-[#22221F] text-[#EDE9DF]'
-                : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
+              ? 'bg-[#22221F] text-[#EDE9DF]'
+              : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
               }`}
           >
             {t.label}
@@ -564,8 +564,8 @@ export function CustomerAccountView({
                     {/* Friendly Consumer Tracking Hero Banner */}
                     <div
                       className={`p-4 border space-y-1.5 ${heroStatus.isNear
-                          ? 'border-[#B86B49] bg-[#E8DFCE]'
-                          : 'border-[#22221F]/12 bg-[#EDE9DF]'
+                        ? 'border-[#B86B49] bg-[#E8DFCE]'
+                        : 'border-[#22221F]/12 bg-[#EDE9DF]'
                         }`}
                     >
                       <div className="flex items-center justify-between gap-3">
@@ -598,7 +598,7 @@ export function CustomerAccountView({
                             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                             <span>
                               {ord.status === 'PAYMENT_FAILED' || ord.paymentStatus === 'FAILED'
-                                ? 'Payment did not go through for this order. Your items and details are saved — retry payment below.'
+                                ? 'Payment did not go through for this order. Your items and details are saved - retry payment below.'
                                 : 'Awaiting payment confirmation. Complete checkout or switch payment provider below.'}
                             </span>
                           </div>

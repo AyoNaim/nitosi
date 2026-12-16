@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS virtual_accounts (
 CREATE INDEX IF NOT EXISTS idx_virtual_accounts_wallet ON virtual_accounts (wallet_id, account_type, status);
 CREATE INDEX IF NOT EXISTS idx_virtual_accounts_user ON virtual_accounts (user_id, account_type);
 
--- 8. Identity verifications (BVN / NIN — hashed & masked, NEVER raw plaintext)
+-- 8. Identity verifications (BVN / NIN - hashed & masked, NEVER raw plaintext)
 CREATE TABLE IF NOT EXISTS identity_verifications (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -77,7 +77,7 @@ const SEED_ARTICLES: SeedEditorialArticle[] = [
       {
         heading: '3. Track your meal from kitchen acceptance to your gate',
         paragraphs: [
-          'Once payment clears via Paystack or Flutterwave, the kitchen receives an instant order alert. You can watch every milestone—Accepted, Preparing, Ready for Dispatch, and Out for Delivery—right inside your Nítòsí customer account.',
+          'Once payment clears via Paystack or Flutterwave, the kitchen receives an instant order alert. You can watch every milestone-Accepted, Preparing, Ready for Dispatch, and Out for Delivery-right inside your Nítòsí customer account.',
         ],
       },
     ],
@@ -100,7 +100,7 @@ const SEED_ARTICLES: SeedEditorialArticle[] = [
     metaDescription:
       'Discover how Nítòsí screens Osogbo pharmacies with PCN premises checks, superintendent pharmacist details, and verified opening hours for safer neighbourhood healthcare.',
     excerpt:
-      'What goes into pharmacy verification in Osogbo—from PCN premises references and physical photographs to responsible over-the-counter availability checks.',
+      'What goes into pharmacy verification in Osogbo-from PCN premises references and physical photographs to responsible over-the-counter availability checks.',
     category: 'Pharmacy and medicine delivery',
     tags: ['Verified Pharmacy', 'PCN Safety', 'Osogbo Healthcare', 'NAFDAC Checks'],
     keywords: [
@@ -152,7 +152,7 @@ const SEED_ARTICLES: SeedEditorialArticle[] = [
       {
         question: 'Can Nítòsí replace visiting a doctor or pharmacist?',
         answer:
-          'No. Nítòsí connects you with verified Osogbo pharmacies to confirm stock and arrange eligible collection or delivery—clinical advice always comes from qualified professionals.',
+          'No. Nítòsí connects you with verified Osogbo pharmacies to confirm stock and arrange eligible collection or delivery-clinical advice always comes from qualified professionals.',
       },
     ],
   },
@@ -265,7 +265,7 @@ const SEED_ARTICLES: SeedEditorialArticle[] = [
     metaDescription:
       'See how Nítòsí matches verified Osogbo orders to nearby dispatch riders, calculates delivery ETAs, and updates your live map until drop-off.',
     excerpt:
-      'Inside Nítòsí’s wave-based Osogbo rider dispatch system—from merchant readiness to real-time arrival updates.',
+      'Inside Nítòsí’s wave-based Osogbo rider dispatch system-from merchant readiness to real-time arrival updates.',
     category: 'Customer guides',
     tags: ['Rider Dispatch', 'Live Map', 'Delivery ETA', 'Osogbo Riders'],
     keywords: [
@@ -360,7 +360,7 @@ const SEED_ARTICLES: SeedEditorialArticle[] = [
     slug: 'osogbo-neighbourhood-delivery-guide-oke-fia-olaiya-dada-estate',
     title: 'Osogbo Neighbourhood Guide: Oke-Fia, Olaiya, Dada Estate, Alekuwodo & Lameco',
     metaDescription:
-      'Explore Nítòsí’s active delivery zones in Osogbo—from Oke-Fia and Olaiya Flyover to Oja Oba, Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.',
+      'Explore Nítòsí’s active delivery zones in Osogbo-from Oke-Fia and Olaiya Flyover to Oja Oba, Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.',
     excerpt:
       'A practical local guide to how Nítòsí serves each Osogbo corridor, typical courier handoff speeds, and verified merchants nearby.',
     category: 'Local guides',

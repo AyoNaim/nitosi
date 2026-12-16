@@ -693,7 +693,7 @@ export async function initializeOrderPayment(
           throw new AppError(
             504,
             'PAYMENT_GATEWAY_TIMEOUT',
-            `${providerLabel} took too long to respond. Your order is saved safely — please retry payment.`,
+            `${providerLabel} took too long to respond. Your order is saved safely - please retry payment.`,
           );
         }
 

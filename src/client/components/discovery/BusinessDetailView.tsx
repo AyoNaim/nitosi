@@ -195,7 +195,7 @@ export function BusinessDetailView({
           ? 'Restaurant & Kitchen'
           : 'Local Business';
     return {
-      title: `${business.name} — ${typeLabel} in ${business.area}, Osogbo | Nítòsí`,
+      title: `${business.name} - ${typeLabel} in ${business.area}, Osogbo | Nítòsí`,
       description:
         business.description?.trim() ||
         `${business.name} in ${business.area}, Osogbo (${business.address}). View verified hours and order on Nítòsí.`,
@@ -380,7 +380,7 @@ export function BusinessDetailView({
         <div className="lg:col-span-6">
           <ProgressiveImage
             src={business.heroImageUrl}
-            alt={`${business.name} — ${business.categoryLabel} in ${business.area}, Osogbo`}
+            alt={`${business.name} - ${business.categoryLabel} in ${business.area}, Osogbo`}
             aspectClass="aspect-[4/3] lg:h-full"
             priority
           />
@@ -514,8 +514,8 @@ export function BusinessDetailView({
                       type="button"
                       onClick={() => setActiveCategory(cat)}
                       className={`px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${activeCategory === cat
-                          ? 'bg-[#22221F] text-[#EDE9DF]'
-                          : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
+                        ? 'bg-[#22221F] text-[#EDE9DF]'
+                        : 'border border-[#22221F]/15 bg-[#F5F2EA] text-[#45443F] hover:text-[#22221F]'
                         }`}
                     >
                       {cat === 'ALL' ? 'All Items' : cat}
@@ -693,8 +693,8 @@ export function BusinessDetailView({
                                 enquiryFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                               }}
                               className={`min-h-[38px] px-3 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${isSelected
-                                  ? 'bg-[#B86B49] text-[#EDE9DF]'
-                                  : 'border border-[#22221F]/30 text-[#22221F] hover:border-[#22221F]'
+                                ? 'bg-[#B86B49] text-[#EDE9DF]'
+                                : 'border border-[#22221F]/30 text-[#22221F] hover:border-[#22221F]'
                                 }`}
                             >
                               {isSelected ? 'Selected for Enquiry' : 'Ask Pharmacist'}

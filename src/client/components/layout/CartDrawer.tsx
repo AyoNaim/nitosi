@@ -374,7 +374,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
           amountKobo: orderRes.order.totalKobo,
           mode: 'LIVE',
           checkoutUrl: null,
-          failedMessage: `${initErrMessage} Your order ${orderRes.order.orderNumber} is saved safely without marking it initialized — retry below or switch payment method.`,
+          failedMessage: `${initErrMessage} Your order ${orderRes.order.orderNumber} is saved safely without marking it initialized - retry below or switch payment method.`,
         });
         notify.error('Payment initialization failed', initErrMessage);
       }
@@ -482,7 +482,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
           ...pendingPayment,
           failedMessage:
             res.message ||
-            'Your payment attempt was declined. Your order and items are preserved — tap Retry Payment or try another method below.',
+            'Your payment attempt was declined. Your order and items are preserved - tap Retry Payment or try another method below.',
         });
       } else {
         notify.warning(
@@ -554,7 +554,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
         setPendingPayment({
           ...pendingPayment,
           failedMessage:
-            'Your payment attempt was declined. Your order and items are preserved — tap Retry Payment or try another method below.',
+            'Your payment attempt was declined. Your order and items are preserved - tap Retry Payment or try another method below.',
         });
         notify.error(
           `Payment declined for ${pendingPayment.order.orderNumber}`,
@@ -735,7 +735,7 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
                       onClick={() => void handleVerifyLivePayment()}
                       className="w-full min-h-[44px] border border-[#22221F]/30 bg-[#EDE9DF] py-2.5 text-xs font-medium text-[#22221F] hover:border-[#22221F] disabled:opacity-50 cursor-pointer"
                     >
-                      {submitting ? 'Verifying with gateway...' : 'I Have Paid — Verify Payment Status'}
+                      {submitting ? 'Verifying with gateway...' : 'I Have Paid - Verify Payment Status'}
                     </button>
                   </div>
                 ) : pendingPayment.mode === 'SANDBOX' && pendingPayment.sandboxVerificationToken ? (

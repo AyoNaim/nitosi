@@ -96,7 +96,7 @@ export function OsogboLandingView({
         eyebrow: meta.eyebrow,
         h1: meta.h1,
         intro:
-          'Order freshly prepared Nigerian dishes—smoky firewood Jollof, pounded yam with egusi, Ofada herb rice, charred suya, and chilled house drinks—from verified kitchens across Osogbo with Paystack and Flutterwave.',
+          'Order freshly prepared Nigerian dishes-smoky firewood Jollof, pounded yam with egusi, Ofada herb rice, charred suya, and chilled house drinks-from verified kitchens across Osogbo with Paystack and Flutterwave.',
         ogImagePath: '/images/menu_jollof_goat.jpg',
         breadcrumbName: 'Osogbo Food Delivery',
         highlights: [
@@ -325,7 +325,7 @@ export function OsogboLandingView({
               <article key={biz.id} className="flex flex-col border border-[#22221F]/15 bg-[#F5F2EA]">
                 <ProgressiveImage
                   src={biz.heroImageUrl}
-                  alt={`${biz.name} — ${biz.categoryLabel} in ${biz.area}, Osogbo`}
+                  alt={`${biz.name} - ${biz.categoryLabel} in ${biz.area}, Osogbo`}
                   aspectClass="aspect-[4/3]"
                 />
                 <div className="p-5 flex-1 flex flex-col justify-between space-y-4">

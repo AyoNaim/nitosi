@@ -282,7 +282,7 @@ export function BusinessVerificationPanel({
       setJustSubmitted(true);
       queryClient.invalidateQueries({ queryKey: ['merchant-workspace'] });
       notify.success(
-        'Verification submitted — awaiting review',
+        'Verification submitted - awaiting review',
         'Your business will appear in public discovery automatically once approved.',
       );
       onSubmitted?.();
@@ -353,7 +353,7 @@ export function BusinessVerificationPanel({
             <Clock className="h-5 w-5 text-[#8C4D30] shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1">
               <div className="text-sm font-semibold text-[#8C4D30]">
-                {justSubmitted ? 'Verification submitted — awaiting review' : 'Verification under administrative review'}
+                {justSubmitted ? 'Verification submitted - awaiting review' : 'Verification under administrative review'}
               </div>
               <p className="text-xs text-[#45443F] leading-relaxed">
                 Your submission is locked while Nítòsí Operations checks your details and premises photographs. Once approved, your business goes live automatically.
@@ -407,8 +407,8 @@ export function BusinessVerificationPanel({
     <section
       aria-label="Business verification onboarding"
       className={`border p-5 sm:p-6 space-y-5 ${status === 'REJECTED'
-          ? 'border-[#7A2E2E]/40 bg-[#F5F2EA]'
-          : 'border-[#B86B49]/50 bg-[#F5F2EA]'
+        ? 'border-[#7A2E2E]/40 bg-[#F5F2EA]'
+        : 'border-[#B86B49]/50 bg-[#F5F2EA]'
         }`}
     >
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -417,7 +417,7 @@ export function BusinessVerificationPanel({
             <Camera className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
               {status === 'REJECTED'
-                ? 'Verification Declined — Action Required'
+                ? 'Verification Declined - Action Required'
                 : status === 'RESUBMISSION_REQUIRED'
                   ? 'Additional Information Requested'
                   : 'Complete Verification to Go Live'}
