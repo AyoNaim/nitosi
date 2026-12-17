@@ -24,6 +24,7 @@ export type AppRoute =
   | 'terms'
   | 'account'
   | 'wallet'
+  | 'track-order'
   | 'merchant'
   | 'merchant-verify'
   | 'admin'
@@ -83,7 +84,7 @@ export function TopBar({ currentRoute, onNavigate, onOpenAuth }: TopBarProps) {
           {navItems.map((item) => {
             const active =
               currentRoute === item.id ||
-              (item.id === 'account' && currentRoute === 'wallet') ||
+              (item.id === 'account' && (currentRoute === 'wallet' || currentRoute === 'track-order')) ||
               (item.id === 'merchant' && currentRoute === 'merchant-verify') ||
               (item.id === 'pharmacies' && currentRoute === 'osogbo-pharmacy') ||
               (item.id === 'restaurants' && currentRoute === 'osogbo-food') ||

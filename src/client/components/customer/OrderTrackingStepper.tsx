@@ -160,8 +160,12 @@ export function OrderTrackingStepper({ order }: OrderTrackingStepperProps) {
         </span>
         {!allCompleted && (
           <span className="inline-flex items-center gap-1.5 text-[11px] text-[#8C4D30]">
-            <span className="h-2 w-2 rounded-full bg-[#B86B49] animate-pulse" aria-hidden="true" />
-            <span>Live status syncing</span>
+            {(order.delivery?.riderId || order.delivery?.status === 'ASSIGNED') &&
+            (order.status === 'READY' || order.status === 'READY_FOR_DISPATCH') ? (
+              <span>Rider assigned · Heading to pickup</span>
+            ) : (
+              <span>Auto-sync active</span>
+            )}
           </span>
         )}
       </div>
@@ -206,7 +210,7 @@ export function OrderTrackingStepper({ order }: OrderTrackingStepperProps) {
                     className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-[#B86B49] bg-[#B86B49]/15 shrink-0"
                     aria-hidden="true"
                   >
-                    <span className="h-2 w-2 rounded-full bg-[#B86B49] animate-pulse" />
+                    <span className="h-2 w-2 rounded-full bg-[#B86B49]" />
                   </span>
                 ) : (
                   <span

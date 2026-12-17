@@ -382,9 +382,11 @@ export function isNoindexPath(pathname: string): boolean {
     clean.startsWith('/merchant-verify') ||
     clean.startsWith('/account') ||
     clean.startsWith('/wallet') ||
+    clean.startsWith('/track') ||
     clean.startsWith('/merchant') ||
     clean.startsWith('/admin') ||
     clean.startsWith('/dispatch') ||
+    clean.startsWith('/architecture') ||
     clean.startsWith('/api')
   );
 }

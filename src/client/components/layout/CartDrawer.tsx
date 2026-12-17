@@ -12,6 +12,7 @@ import {
   AlertTriangle,
   RefreshCw,
   Wallet,
+  LocateFixed,
 } from 'lucide-react';
 import { apiFetch, ApiClientError } from '../../lib/api';
 import { formatNairaFromKobo, isSafeHttpsCheckoutUrl } from '../../lib/format';
@@ -33,6 +34,7 @@ interface CartDrawerProps {
   onRequireAuth: () => void;
   onOrderCompleted: () => void;
   onNavigateWallet?: () => void;
+  onTrackOrder?: (orderId: string) => void;
 }
 
 interface PendingPaymentSession {
@@ -65,7 +67,12 @@ function tryTopLevelGatewayRedirect(checkoutUrl: string): boolean {
   return false;
 }
 
-export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }: CartDrawerProps) {
+export function CartDrawer({
+  onRequireAuth,
+  onOrderCompleted,
+  onNavigateWallet,
+  onTrackOrder,
+}: CartDrawerProps) {
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
@@ -101,6 +108,9 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
   const [fulfilmentMethod, setFulfilmentMethod] = useState<FulfilmentMethod>(preferredFulfilment);
   const [deliveryArea, setDeliveryArea] = useState(user?.defaultArea || 'Oke-Fia');
   const [deliveryAddress, setDeliveryAddress] = useState(user?.savedAddress || '');
+  const [deliveryLatitude, setDeliveryLatitude] = useState<number | null>(null);
+  const [deliveryLongitude, setDeliveryLongitude] = useState<number | null>(null);
+  const [capturingGps, setCapturingGps] = useState(false);
   const [customerPhone, setCustomerPhone] = useState(user?.phone || '');
   const [deliveryInstructions, setDeliveryInstructions] = useState('');
   const [prescriptionReference, setPrescriptionReference] = useState('');
@@ -150,6 +160,36 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
   const handleClose = () => {
     setConfirmedOrder(null);
     closeDrawer();
+  };
+
+  const handleCaptureDropoffGps = () => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      notify.info('GPS unavailable', 'Your browser does not support automatic location pin capture.');
+      return;
+    }
+    setCapturingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setCapturingGps(false);
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        if (Math.abs(lat) < 0.01 && Math.abs(lng) < 0.01) {
+          notify.error('Invalid GPS fix', 'Please rely on your Osogbo street address and landmark.');
+          return;
+        }
+        setDeliveryLatitude(lat);
+        setDeliveryLongitude(lng);
+        notify.success('Exact drop-off pin saved', 'Your dispatch rider will see this exact pin on their map.');
+      },
+      (err) => {
+        setCapturingGps(false);
+        notify.info(
+          'GPS pin not captured',
+          err.message || 'Your rider will use your Osogbo street address and landmark instead.',
+        );
+      },
+      { enableHighAccuracy: true, timeout: 8_000, maximumAge: 60_000 },
+    );
   };
 
   const handleRefreshExpiredIntent = async () => {
@@ -287,6 +327,14 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
             fulfilmentMethod === 'COLLECTION'
               ? deliveryAddress.trim() || `In-person collection at ${activeBusinessName || 'provider counter'}`
               : deliveryAddress.trim(),
+          deliveryLatitude:
+            fulfilmentMethod === 'DELIVERY' && deliveryLatitude !== null && deliveryLongitude !== null
+              ? deliveryLatitude
+              : undefined,
+          deliveryLongitude:
+            fulfilmentMethod === 'DELIVERY' && deliveryLatitude !== null && deliveryLongitude !== null
+              ? deliveryLongitude
+              : undefined,
           deliveryInstructions: deliveryInstructions.trim(),
           prescriptionReference: needsPrescriptionRef ? prescriptionReference.trim() : undefined,
           customerPhone: customerPhone.trim(),
@@ -317,6 +365,8 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
       if (paymentProvider === 'WALLET' && orderRes.order.paymentStatus === 'PAID') {
         clearPendingIntent();
         clearActiveCheckout();
+        setDeliveryLatitude(null);
+        setDeliveryLongitude(null);
         void queryClient.invalidateQueries({ queryKey: ['customer-wallet'] });
         void queryClient.invalidateQueries({ queryKey: ['customer-wallet-transactions'] });
         void queryClient.invalidateQueries({ queryKey: ['my-notifications'] });
@@ -642,9 +692,14 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
               <button
                 type="button"
                 onClick={() => {
+                  const targetOrderId = confirmedOrder.id;
                   setConfirmedOrder(null);
                   closeDrawer();
-                  onOrderCompleted();
+                  if (onTrackOrder) {
+                    onTrackOrder(targetOrderId);
+                  } else {
+                    onOrderCompleted();
+                  }
                 }}
                 className="w-full min-h-[46px] bg-[#22221F] py-3.5 text-sm font-medium text-[#EDE9DF] hover:bg-[#B86B49] transition-colors cursor-pointer"
               >
@@ -1001,8 +1056,32 @@ export function CartDrawer({ onRequireAuth, onOrderCompleted, onNavigateWallet }
                 </div>
 
                 {fulfilmentMethod === 'DELIVERY' && (
-                  <div>
-                    <label className="block text-xs font-medium mb-1">Delivery street address &amp; landmark</label>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-medium">Delivery street address &amp; landmark</label>
+                      {deliveryLatitude !== null && deliveryLongitude !== null ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeliveryLatitude(null);
+                            setDeliveryLongitude(null);
+                          }}
+                          className="text-[11px] font-medium text-[#2C4A2B] underline underline-offset-4 cursor-pointer"
+                        >
+                          Exact GPS pin saved (Clear)
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={capturingGps}
+                          onClick={handleCaptureDropoffGps}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#B86B49] underline underline-offset-4 hover:text-[#22221F] cursor-pointer"
+                        >
+                          <LocateFixed className="h-3 w-3" aria-hidden="true" />
+                          <span>{capturingGps ? 'Locating...' : 'Pin current GPS'}</span>
+                        </button>
+                      )}
+                    </div>
                     <div className="flex items-center gap-2 border border-[#22221F]/25 bg-[#F5F2EA] px-3 py-2.5">
                       <MapPin className="h-3.5 w-3.5 text-[#B86B49] shrink-0" aria-hidden="true" />
                       <input

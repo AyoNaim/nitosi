@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Map as MapLibreMap, NavigationControl, Marker, setWorkerUrl } from 'maplibre-gl';
-import { MapPin, ExternalLink } from 'lucide-react';
+import {
+  AttributionControl,
+  Map as MapLibreMap,
+  NavigationControl,
+  Marker,
+  setWorkerUrl,
+} from 'maplibre-gl';
+import { MapPin, ExternalLink, RotateCcw } from 'lucide-react';
 import type { BusinessSummary } from '../../../shared/types';
+import { buildClientMapStyle, getClientMapConfig, isFatalMapError } from '../../lib/mapStyle';
 
 const baseUrl = import.meta.env.BASE_URL || '/';
 setWorkerUrl(`${baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`}maplibre-gl-worker.mjs`);
@@ -24,6 +31,7 @@ export function MapView({
   const [tileError, setTileError] = useState(false);
 
   const focused = businesses.find((b) => b.id === selectedId) || businesses[0];
+  const mapConfig = getClientMapConfig();
 
   useEffect(() => {
     if (!containerRef.current || tileError) return;
@@ -35,34 +43,22 @@ export function MapView({
     try {
       map = new MapLibreMap({
         container: containerRef.current,
-        style: {
-          version: 8,
-          sources: {
-            osm: {
-              type: 'raster',
-              tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-              tileSize: 256,
-              attribution: '&copy; OpenStreetMap contributors',
-            },
-          },
-          layers: [
-            {
-              id: 'osm-tiles',
-              type: 'raster',
-              source: 'osm',
-              minzoom: 0,
-              maxzoom: 19,
-            },
-          ],
-        },
+        style: buildClientMapStyle(),
+        attributionControl: false,
         center: [centerLng, centerLat],
         zoom: businesses.length === 1 ? 15 : 13.2,
       });
 
       map.addControl(new NavigationControl({ showCompass: false }), 'top-right');
+      map.addControl(
+        new AttributionControl({ compact: true, customAttribution: mapConfig.attribution }),
+        'bottom-right',
+      );
 
-      map.on('error', () => {
-        setTileError(true);
+      map.on('error', (evt) => {
+        if (isFatalMapError(evt)) {
+          setTileError(true);
+        }
       });
 
       for (const biz of businesses) {
@@ -70,10 +66,11 @@ export function MapView({
         el.type = 'button';
         el.setAttribute('aria-label', `${biz.name} in ${biz.area}`);
         const isSelected = biz.id === selectedId;
-        el.className = `px-2.5 py-1 text-[11px] font-medium border transition-transform cursor-pointer ${isSelected
+        el.className = `px-2.5 py-1 text-[11px] font-medium border transition-transform cursor-pointer ${
+          isSelected
             ? 'bg-[#B86B49] text-[#EDE9DF] border-[#22221F] scale-105 z-10'
             : 'bg-[#22221F] text-[#EDE9DF] border-[#EDE9DF]/60 hover:bg-[#B86B49]'
-          }`;
+        }`;
         el.textContent = biz.name.split(' ').slice(0, 2).join(' ');
         el.addEventListener('click', () => {
           onSelectBusiness?.(biz);
@@ -93,7 +90,15 @@ export function MapView({
       map?.remove();
       mapRef.current = null;
     };
-  }, [businesses, selectedId, tileError, focused?.latitude, focused?.longitude, onSelectBusiness]);
+  }, [
+    businesses,
+    selectedId,
+    tileError,
+    focused?.latitude,
+    focused?.longitude,
+    onSelectBusiness,
+    mapConfig.attribution,
+  ]);
 
   const directionsHref = focused
     ? `https://www.openstreetmap.org/directions?to=${focused.latitude}%2C${focused.longitude}`
@@ -120,7 +125,6 @@ export function MapView({
       </div>
 
       {tileError ? (
-        /* Resilient local coordinate grid fallback if sandbox blocks external OSM tiles */
         <div className={`relative w-full ${heightClass} overflow-hidden bg-[#E5E0D4] p-5 flex flex-col justify-between`}>
           <div
             aria-hidden="true"
@@ -131,9 +135,16 @@ export function MapView({
               backgroundSize: '36px 36px',
             }}
           />
-          <div className="relative z-10 flex items-center justify-between text-xs text-[#45443F]">
-            <span>Osogbo Spatial Reference (7.7710° N, 4.5560° E)</span>
-            <span className="font-mono tabular-nums">{businesses.length} locations</span>
+          <div className="relative z-10 flex items-center justify-between gap-2 text-xs text-[#45443F]">
+            <span>Osogbo Spatial Reference ({mapConfig.attribution})</span>
+            <button
+              type="button"
+              onClick={() => setTileError(false)}
+              className="inline-flex items-center gap-1 border border-[#22221F]/25 bg-[#F5F2EA] px-2.5 py-1 text-[11px] font-medium text-[#22221F] hover:bg-[#22221F] hover:text-[#EDE9DF] cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              <span>Retry Map</span>
+            </button>
           </div>
           <div className="relative z-10 grid grid-cols-1 sm:grid-cols-2 gap-2.5 my-auto">
             {businesses.map((biz) => {
@@ -143,10 +154,11 @@ export function MapView({
                   key={biz.id}
                   type="button"
                   onClick={() => onSelectBusiness?.(biz)}
-                  className={`text-left p-3 border transition-colors ${isSelected
+                  className={`text-left p-3 border transition-colors ${
+                    isSelected
                       ? 'bg-[#22221F] text-[#EDE9DF] border-[#22221F]'
                       : 'bg-[#EDE9DF]/95 text-[#22221F] border-[#22221F]/15 hover:border-[#B86B49]'
-                    }`}
+                  }`}
                 >
                   <div className="text-xs font-semibold truncate">{biz.name}</div>
                   <div className="text-[11px] opacity-80 truncate mt-0.5">

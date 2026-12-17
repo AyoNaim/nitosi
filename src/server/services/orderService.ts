@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, toBool, toInt, toIso, withTransaction } from '../db/client';
+import { getDb, toBool, toInt, toIso, toNum, withTransaction } from '../db/client';
 import type {
   AuthUser,
   DeliveryRecord,
@@ -84,6 +84,7 @@ export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promi
   for (const dRow of deliveryRes.rows) {
     deliveryMap.set(String(dRow.order_id), {
       id: String(dRow.id),
+      riderId: dRow.rider_id ? String(dRow.rider_id) : null,
       partnerName: String(dRow.partner_name),
       partnerPhone: String(dRow.partner_phone),
       status: dRow.status as DeliveryStatus,
@@ -113,6 +114,8 @@ export async function hydrateOrders(orderRows: Record<string, unknown>[]): Promi
       fulfilmentMethod: o.fulfilment_method as FulfilmentMethod,
       deliveryArea: String(o.delivery_area),
       deliveryAddress: String(o.delivery_address),
+      deliveryLatitude: o.delivery_latitude != null ? toNum(o.delivery_latitude) : null,
+      deliveryLongitude: o.delivery_longitude != null ? toNum(o.delivery_longitude) : null,
       deliveryInstructions: String(o.delivery_instructions || ''),
       requiresPharmacistConfirmation: toBool(o.requires_pharmacist_confirmation),
       requiresPrescriptionValidation: toBool(o.requires_prescription_validation),
@@ -143,6 +146,8 @@ export async function createOrder(
     fulfilmentMethod: FulfilmentMethod;
     deliveryArea: string;
     deliveryAddress: string;
+    deliveryLatitude?: number | null;
+    deliveryLongitude?: number | null;
     deliveryInstructions: string;
     prescriptionReference?: string;
     customerPhone?: string;
@@ -398,13 +403,13 @@ export async function createOrder(
       `INSERT INTO orders (
         id, order_number, order_category, order_channel, ussd_session_id,
         customer_id, business_id, fulfilment_method,
-        delivery_area, delivery_address, delivery_instructions,
+        delivery_area, delivery_address, delivery_latitude, delivery_longitude, delivery_instructions,
         requires_pharmacist_confirmation, requires_prescription_validation,
         prescription_reference, prescription_verified,
         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
         status, payment_status, payment_provider, payment_reference, idempotency_key,
         created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, FALSE, $15, $16, $17, $18, $19, 'PENDING', $20, $21, $22, $23, $24)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, FALSE, $17, $18, $19, $20, $21, 'PENDING', $22, $23, $24, $25, $26)`,
       [
         orderId,
         orderNumber,
@@ -416,6 +421,8 @@ export async function createOrder(
         input.fulfilmentMethod,
         input.deliveryArea,
         input.deliveryAddress,
+        input.deliveryLatitude ?? null,
+        input.deliveryLongitude ?? null,
         input.deliveryInstructions,
         requiresPharmacistConfirmation,
         requiresPrescriptionValidation,

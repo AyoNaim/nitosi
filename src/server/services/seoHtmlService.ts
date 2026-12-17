@@ -141,10 +141,14 @@ async function resolveSeoPagePayload(pathname: string, canonicalOrigin: string):
       ['/register', 'Create a Customer Account | Nítòsí', 'Create your Nítòsí customer account for Osogbo food delivery and pharmacy stock enquiries.'],
       ['/register-merchant', 'List Your Osogbo Business | Nítòsí', 'Register your Osogbo pharmacy, restaurant, or local business for Nítòsí verification.'],
       ['/merchant-verify', 'Merchant Verification Submission | Nítòsí', 'Submit physical business photos and PCN credentials for Osogbo verification.'],
+      ['/merchant/verify', 'Merchant Verification Submission | Nítòsí', 'Submit physical business photos and PCN credentials for Osogbo verification.'],
       ['/account', 'My Account & Order History | Nítòsí', 'Manage your Nítòsí orders, live rider tracking, and pharmacy enquiries.'],
+      ['/wallet', 'Nítòsí Wallet & Bank Transfers | Nítòsí', 'Manage prepaid Nítòsí Wallet balances, PayVessel virtual accounts, and order payments.'],
+      ['/track', 'Live Order & Rider Tracking | Nítòsí', 'Follow your assigned Nítòsí dispatch rider live on an interactive Osogbo map.'],
       ['/merchant', 'Merchant Operations Portal | Nítòsí', 'Manage incoming Osogbo orders, menu items, and pharmacy stock confirmations.'],
       ['/admin', 'Nítòsí Operations Console', 'Internal moderation, verification, and dispatch oversight.'],
       ['/dispatch', 'Nítòsí Dispatch Console', 'Live Osogbo rider dispatch management.'],
+      ['/architecture', 'System Architecture | Nítòsí', 'Nítòsí platform engineering architecture overview.'],
     ];
 
     const matched = titleMap.find(([prefix]) => cleanPath === prefix || cleanPath.startsWith(`${prefix}/`));

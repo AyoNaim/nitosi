@@ -260,6 +260,7 @@ export interface OrderStatusHistoryRecord {
 
 export interface DeliveryRecord {
   id: string;
+  riderId?: string | null;
   partnerName: string;
   partnerPhone: string;
   status: DeliveryStatus;
@@ -286,6 +287,8 @@ export interface OrderRecord {
   fulfilmentMethod: FulfilmentMethod;
   deliveryArea: string;
   deliveryAddress: string;
+  deliveryLatitude?: number | null;
+  deliveryLongitude?: number | null;
   deliveryInstructions: string;
   requiresPharmacistConfirmation: boolean;
   requiresPrescriptionValidation: boolean;
@@ -451,10 +454,14 @@ export interface GoogleOAuthStatus {
   warnings?: string[];
 }
 
+export type LocationFreshness = 'LIVE' | 'DELAYED' | 'STALE' | 'UNAVAILABLE';
+
 export interface TrackingCoordinate {
   latitude: number;
   longitude: number;
+  accuracyMeters?: number | null;
   headingDegrees: number | null;
+  speedMps?: number | null;
   recordedAt: string | null;
 }
 
@@ -490,6 +497,7 @@ export interface LiveOrderTrackingData {
   operationalSubtitle: string;
   estimatedMinutes: number | null;
   lastUpdatedAt: string;
+  locationFreshness: LocationFreshness;
   riderLocationIsStale: boolean;
   riderLocationStaleSeconds: number | null;
   pickup: {
@@ -505,6 +513,7 @@ export interface LiveOrderTrackingData {
     address: string;
     latitude: number;
     longitude: number;
+    precision?: 'EXACT' | 'ESTIMATED';
   };
   assignedRider: {
     riderId: string;

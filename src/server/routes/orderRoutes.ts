@@ -33,6 +33,8 @@ orderRouter.post(
         fulfilmentMethod: input.fulfilmentMethod,
         deliveryArea: input.deliveryArea,
         deliveryAddress: input.deliveryAddress,
+        deliveryLatitude: input.deliveryLatitude ?? null,
+        deliveryLongitude: input.deliveryLongitude ?? null,
         deliveryInstructions: input.deliveryInstructions,
         prescriptionReference: input.prescriptionReference,
         customerPhone: input.customerPhone,

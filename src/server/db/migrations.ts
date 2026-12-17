@@ -1257,6 +1257,14 @@ ALTER TABLE payvessel_webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payvessel_reconciliation_snapshots ENABLE ROW LEVEL SECURITY;
 `;
 
+export const TRACKING_PRECISION_AND_GPS_INTEGRITY_SQL = `
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude DOUBLE PRECISION;
+
+CREATE INDEX IF NOT EXISTS idx_rider_loc_history_delivery_recorded
+  ON rider_location_history (active_delivery_id, recorded_at DESC);
+`;
+
 export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '001_initial_nitosi_postgres',
@@ -1277,6 +1285,10 @@ export const MIGRATIONS: PostgresMigration[] = [
   {
     id: '012_wallets_ledger_payvessel',
     sql: WALLET_LEDGER_PAYVESSEL_MIGRATION_SQL,
+  },
+  {
+    id: '013_tracking_precision_and_gps_integrity',
+    sql: TRACKING_PRECISION_AND_GPS_INTEGRITY_SQL,
   },
 ];
 

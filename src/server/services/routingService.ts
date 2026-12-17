@@ -58,6 +58,39 @@ export function resolveOsogboDestinationCoordinates(area: string, address?: stri
   };
 }
 
+export function resolveAuthoritativeDropoffCoordinates(params: {
+  deliveryLatitude?: number | null;
+  deliveryLongitude?: number | null;
+  area: string;
+  address?: string | null;
+}): LatLngPoint & { precision: 'EXACT' | 'ESTIMATED' } {
+  const lat = params.deliveryLatitude;
+  const lng = params.deliveryLongitude;
+  if (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180 &&
+    !(Math.abs(lat) < 0.01 && Math.abs(lng) < 0.01)
+  ) {
+    return {
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lng.toFixed(6)),
+      precision: 'EXACT',
+    };
+  }
+
+  const estimated = resolveOsogboDestinationCoordinates(params.area, params.address);
+  return {
+    ...estimated,
+    precision: 'ESTIMATED',
+  };
+}
+
 export function haversineDistanceMeters(aLat: number, aLng: number, bLat: number, bLng: number): number {
   const R = 6_371_000;
   const toRad = (deg: number) => (deg * Math.PI) / 180;

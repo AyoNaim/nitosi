@@ -2840,6 +2840,22 @@ function resolveOsogboDestinationCoordinates(area, address) {
     longitude: Number(lng.toFixed(6))
   };
 }
+function resolveAuthoritativeDropoffCoordinates(params) {
+  const lat = params.deliveryLatitude;
+  const lng = params.deliveryLongitude;
+  if (typeof lat === "number" && typeof lng === "number" && Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && !(Math.abs(lat) < 0.01 && Math.abs(lng) < 0.01)) {
+    return {
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lng.toFixed(6)),
+      precision: "EXACT"
+    };
+  }
+  const estimated = resolveOsogboDestinationCoordinates(params.area, params.address);
+  return {
+    ...estimated,
+    precision: "ESTIMATED"
+  };
+}
 function haversineDistanceMeters(aLat, aLng, bLat, bLng) {
   const R = 6371e3;
   const toRad = (deg) => deg * Math.PI / 180;
@@ -4552,7 +4568,7 @@ async function initializeOrderPayment(customer, orderId, overrideProvider, reque
           throw new AppError(
             504,
             "PAYMENT_GATEWAY_TIMEOUT",
-            `${providerLabel} took too long to respond. Your order is saved safely \u2014 please retry payment.`
+            `${providerLabel} took too long to respond. Your order is saved safely - please retry payment.`
           );
         }
         emitStructuredLog("error", "payment_gateway_network_error", {
@@ -6020,6 +6036,7 @@ async function hydrateOrders(orderRows) {
   for (const dRow of deliveryRes.rows) {
     deliveryMap.set(String(dRow.order_id), {
       id: String(dRow.id),
+      riderId: dRow.rider_id ? String(dRow.rider_id) : null,
       partnerName: String(dRow.partner_name),
       partnerPhone: String(dRow.partner_phone),
       status: dRow.status,
@@ -6048,6 +6065,8 @@ async function hydrateOrders(orderRows) {
       fulfilmentMethod: o.fulfilment_method,
       deliveryArea: String(o.delivery_area),
       deliveryAddress: String(o.delivery_address),
+      deliveryLatitude: o.delivery_latitude != null ? toNum(o.delivery_latitude) : null,
+      deliveryLongitude: o.delivery_longitude != null ? toNum(o.delivery_longitude) : null,
       deliveryInstructions: String(o.delivery_instructions || ""),
       requiresPharmacistConfirmation: toBool(o.requires_pharmacist_confirmation),
       requiresPrescriptionValidation: toBool(o.requires_prescription_validation),
@@ -6257,13 +6276,13 @@ async function createOrder(customer, input, requestId) {
       `INSERT INTO orders (
         id, order_number, order_category, order_channel, ussd_session_id,
         customer_id, business_id, fulfilment_method,
-        delivery_area, delivery_address, delivery_instructions,
+        delivery_area, delivery_address, delivery_latitude, delivery_longitude, delivery_instructions,
         requires_pharmacist_confirmation, requires_prescription_validation,
         prescription_reference, prescription_verified,
         subtotal_kobo, delivery_fee_kobo, service_fee_kobo, total_kobo,
         status, payment_status, payment_provider, payment_reference, idempotency_key,
         created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, FALSE, $15, $16, $17, $18, $19, 'PENDING', $20, $21, $22, $23, $24)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, FALSE, $17, $18, $19, $20, $21, 'PENDING', $22, $23, $24, $25, $26)`,
       [
         orderId,
         orderNumber,
@@ -6275,6 +6294,8 @@ async function createOrder(customer, input, requestId) {
         input.fulfilmentMethod,
         input.deliveryArea,
         input.deliveryAddress,
+        input.deliveryLatitude ?? null,
+        input.deliveryLongitude ?? null,
         input.deliveryInstructions,
         requiresPharmacistConfirmation,
         requiresPrescriptionValidation,
@@ -6312,7 +6333,7 @@ async function createOrder(customer, input, requestId) {
         ]
       );
     }
-    const initialNote = isPharmacy ? requiresPrescriptionValidation ? "Pharmacy order submitted \u2014 awaiting payment & pharmacist prescription verification." : requiresPharmacistConfirmation ? "Pharmacy order submitted \u2014 awaiting payment & pharmacist shelf confirmation." : "Pharmacy order submitted \u2014 awaiting payment verification." : "Order placed \u2014 awaiting payment verification.";
+    const initialNote = isPharmacy ? requiresPrescriptionValidation ? "Pharmacy order submitted - awaiting payment & pharmacist prescription verification." : requiresPharmacistConfirmation ? "Pharmacy order submitted - awaiting payment & pharmacist shelf confirmation." : "Pharmacy order submitted - awaiting payment verification." : "Order placed - awaiting payment verification.";
     await tx.execute(
       "INSERT INTO order_status_history (id, order_id, status, note, actor_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
       [crypto16.randomUUID(), orderId, initialStatus, initialNote, customer.fullName, nowIso]
@@ -6593,7 +6614,7 @@ async function advanceEligibleOrderPostPayment(tx, order, nowIso) {
           crypto16.randomUUID(),
           order.id,
           nextStatus,
-          `Your order w\xE0 n\xEDt\xF2s\xED! Payment confirmed \u2014 order entered dispatch queue for ${order.business_name}.`,
+          `Your order w\xE0 n\xEDt\xF2s\xED! Payment confirmed - order entered dispatch queue for ${order.business_name}.`,
           "N\xEDt\xF2s\xED Dispatch Automation",
           nowIso
         ]
@@ -6622,7 +6643,7 @@ async function advanceEligibleOrderPostPayment(tx, order, nowIso) {
         crypto16.randomUUID(),
         order.id,
         collectionStatus,
-        `Your order w\xE0 n\xEDt\xF2s\xED! Payment confirmed \u2014 ${order.business_name} is preparing your collection order.`,
+        `Your order w\xE0 n\xEDt\xF2s\xED! Payment confirmed - ${order.business_name} is preparing your collection order.`,
         "N\xEDt\xF2s\xED Order Automation",
         nowIso
       ]
@@ -8631,6 +8652,13 @@ ALTER TABLE wallet_adjustments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payvessel_webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payvessel_reconciliation_snapshots ENABLE ROW LEVEL SECURITY;
 `;
+var TRACKING_PRECISION_AND_GPS_INTEGRITY_SQL = `
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude DOUBLE PRECISION;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude DOUBLE PRECISION;
+
+CREATE INDEX IF NOT EXISTS idx_rider_loc_history_delivery_recorded
+  ON rider_location_history (active_delivery_id, recorded_at DESC);
+`;
 var MIGRATIONS = [
   {
     id: "001_initial_nitosi_postgres",
@@ -8651,6 +8679,10 @@ var MIGRATIONS = [
   {
     id: "012_wallets_ledger_payvessel",
     sql: WALLET_LEDGER_PAYVESSEL_MIGRATION_SQL
+  },
+  {
+    id: "013_tracking_precision_and_gps_integrity",
+    sql: TRACKING_PRECISION_AND_GPS_INTEGRITY_SQL
   }
 ];
 var MIGRATION_ADVISORY_LOCK_KEY = 72839104;
@@ -8772,7 +8804,7 @@ var SEED_ARTICLES = [
       {
         heading: "3. Track your meal from kitchen acceptance to your gate",
         paragraphs: [
-          "Once payment clears via Paystack or Flutterwave, the kitchen receives an instant order alert. You can watch every milestone\u2014Accepted, Preparing, Ready for Dispatch, and Out for Delivery\u2014right inside your N\xEDt\xF2s\xED customer account."
+          "Once payment clears via Paystack or Flutterwave, the kitchen receives an instant order alert. You can watch every milestone-Accepted, Preparing, Ready for Dispatch, and Out for Delivery-right inside your N\xEDt\xF2s\xED customer account."
         ]
       }
     ],
@@ -8791,7 +8823,7 @@ var SEED_ARTICLES = [
     slug: "verified-pharmacies-in-osogbo-guide",
     title: "How to Find Verified Pharmacies in Osogbo and Check Authentic Stock",
     metaDescription: "Discover how N\xEDt\xF2s\xED screens Osogbo pharmacies with PCN premises checks, superintendent pharmacist details, and verified opening hours for safer neighbourhood healthcare.",
-    excerpt: "What goes into pharmacy verification in Osogbo\u2014from PCN premises references and physical photographs to responsible over-the-counter availability checks.",
+    excerpt: "What goes into pharmacy verification in Osogbo-from PCN premises references and physical photographs to responsible over-the-counter availability checks.",
     category: "Pharmacy and medicine delivery",
     tags: ["Verified Pharmacy", "PCN Safety", "Osogbo Healthcare", "NAFDAC Checks"],
     keywords: [
@@ -8841,7 +8873,7 @@ var SEED_ARTICLES = [
       },
       {
         question: "Can N\xEDt\xF2s\xED replace visiting a doctor or pharmacist?",
-        answer: "No. N\xEDt\xF2s\xED connects you with verified Osogbo pharmacies to confirm stock and arrange eligible collection or delivery\u2014clinical advice always comes from qualified professionals."
+        answer: "No. N\xEDt\xF2s\xED connects you with verified Osogbo pharmacies to confirm stock and arrange eligible collection or delivery-clinical advice always comes from qualified professionals."
       }
     ]
   },
@@ -8946,7 +8978,7 @@ var SEED_ARTICLES = [
     slug: "how-live-dispatch-and-neighbourhood-delivery-works-in-osogbo",
     title: "How Live Rider Dispatch & Real-Time Tracking Works Across Osogbo",
     metaDescription: "See how N\xEDt\xF2s\xED matches verified Osogbo orders to nearby dispatch riders, calculates delivery ETAs, and updates your live map until drop-off.",
-    excerpt: "Inside N\xEDt\xF2s\xED\u2019s wave-based Osogbo rider dispatch system\u2014from merchant readiness to real-time arrival updates.",
+    excerpt: "Inside N\xEDt\xF2s\xED\u2019s wave-based Osogbo rider dispatch system-from merchant readiness to real-time arrival updates.",
     category: "Customer guides",
     tags: ["Rider Dispatch", "Live Map", "Delivery ETA", "Osogbo Riders"],
     keywords: [
@@ -9036,7 +9068,7 @@ var SEED_ARTICLES = [
   {
     slug: "osogbo-neighbourhood-delivery-guide-oke-fia-olaiya-dada-estate",
     title: "Osogbo Neighbourhood Guide: Oke-Fia, Olaiya, Dada Estate, Alekuwodo & Lameco",
-    metaDescription: "Explore N\xEDt\xF2s\xED\u2019s active delivery zones in Osogbo\u2014from Oke-Fia and Olaiya Flyover to Oja Oba, Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.",
+    metaDescription: "Explore N\xEDt\xF2s\xED\u2019s active delivery zones in Osogbo-from Oke-Fia and Olaiya Flyover to Oja Oba, Alekuwodo, Dada Estate, Ring Road / Lameco, and Osunjela.",
     excerpt: "A practical local guide to how N\xEDt\xF2s\xED serves each Osogbo corridor, typical courier handoff speeds, and verified merchants nearby.",
     category: "Local guides",
     tags: ["Oke-Fia", "Olaiya", "Dada Estate", "Ring Road Lameco", "Osunjela"],
@@ -9584,7 +9616,7 @@ async function seedInitialData(executor) {
       "Tramadol 50mg Capsules",
       "Restricted Schedule",
       "Tramadol Hydrochloride",
-      "Controlled opioid analgesic \u2014 strictly excluded from online commerce under Nigerian regulations.",
+      "Controlled opioid analgesic - strictly excluded from online commerce under Nigerian regulations.",
       "/images/prod_tramadol_restricted.jpg",
       "Blister of 10 Capsules",
       "Controlled Substances",
@@ -9960,7 +9992,7 @@ async function ensureUpgradeDemoRecords(db) {
         indicative_price_kobo, stock_quantity, last_confirmed_at, notes, created_at, updated_at
       ) VALUES (
         $1, $2, 'Tramadol 50mg Capsules', 'Restricted Schedule', 'Tramadol Hydrochloride',
-        'Controlled opioid analgesic \u2014 strictly excluded from online commerce under Nigerian regulations.',
+        'Controlled opioid analgesic - strictly excluded from online commerce under Nigerian regulations.',
         '/images/prod_tramadol_restricted.jpg',
         'Blister of 10 Capsules', 'Controlled Substances', TRUE, TRUE,
         'PROHIBITED_CONTROLLED', 'PAUSED', 'UNAVAILABLE', NULL, 0, $3,
@@ -10008,13 +10040,13 @@ function getGoogleOAuthDiagnostics() {
   if (!clientId || clientId === "MY_GOOGLE_CLIENT_ID") {
     missing.push("GOOGLE_CLIENT_ID");
   } else if (!clientId.endsWith(".apps.googleusercontent.com")) {
-    warnings.push("GOOGLE_CLIENT_ID does not end with .apps.googleusercontent.com \u2014 verify Web application client ID.");
+    warnings.push("GOOGLE_CLIENT_ID does not end with .apps.googleusercontent.com - verify Web application client ID.");
   }
   if (!clientSecret || clientSecret === "MY_GOOGLE_CLIENT_SECRET") {
     missing.push("GOOGLE_CLIENT_SECRET");
   }
   if (process.env.VITE_GOOGLE_CLIENT_SECRET) {
-    warnings.push("Remove VITE_GOOGLE_CLIENT_SECRET immediately \u2014 OAuth secrets must remain strictly server-side.");
+    warnings.push("Remove VITE_GOOGLE_CLIENT_SECRET immediately - OAuth secrets must remain strictly server-side.");
   }
   return {
     configured: missing.length === 0,
@@ -10721,6 +10753,8 @@ var createOrderSchema = z.object({
   fulfilmentMethod: z.enum(["DELIVERY", "COLLECTION"]),
   deliveryArea: z.string().trim().min(2).max(60),
   deliveryAddress: z.string().trim().min(4, "Enter your delivery address or collection note").max(240),
+  deliveryLatitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  deliveryLongitude: z.number().finite().min(-180).max(180).nullable().optional(),
   deliveryInstructions: z.string().trim().max(240).optional().default(""),
   prescriptionReference: z.string().trim().max(160).optional().default(""),
   customerPhone: z.string().trim().min(10, "Enter a valid Nigerian phone number").max(20).optional(),
@@ -10736,6 +10770,28 @@ var createOrderSchema = z.object({
       message: "Each order item must reference a menu item or pharmacy product"
     })
   ).min(1, "Add at least one item to your order")
+}).superRefine((val, ctx) => {
+  const hasLat = typeof val.deliveryLatitude === "number";
+  const hasLng = typeof val.deliveryLongitude === "number";
+  if (hasLat !== hasLng) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: hasLat ? ["deliveryLongitude"] : ["deliveryLatitude"],
+      message: "Both deliveryLatitude and deliveryLongitude must be provided together"
+    });
+    return;
+  }
+  if (hasLat && hasLng) {
+    const lat = val.deliveryLatitude;
+    const lng = val.deliveryLongitude;
+    if (Math.abs(lat) < 0.01 && Math.abs(lng) < 0.01) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["deliveryLatitude"],
+        message: "Delivery coordinates cannot be Null Island (0, 0)"
+      });
+    }
+  }
 });
 var updateOrderStatusSchema = z.object({
   nextStatus: z.enum([
@@ -10940,8 +10996,8 @@ var verifyKycSchema = z.object({
   gender: z.enum(["MALE", "FEMALE"]),
   birthday: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD date of birth format"),
   phoneNumber: z.string().trim().min(10, "Enter a valid Nigerian phone number").max(20),
-  consentAccepted: z.literal(true, {
-    errorMap: () => ({ message: "Confirm your consent to verify your identity with N\xEDt\xF2s\xED and PayVessel" })
+  consentAccepted: z.boolean().refine((val) => val === true, {
+    message: "Confirm your consent to verify your identity with N\xEDt\xF2s\xED and PayVessel"
   })
 });
 var createPermanentVirtualAccountSchema = z.object({
@@ -11360,7 +11416,7 @@ async function sendEmailVerificationOtp(params) {
     intro: `Enter the 6-digit code below to finish setting up your ${params.accountTypeLabel} on N\xEDt\xF2s\xED Osogbo.`,
     code: params.code,
     expiresMinutes: params.expiresMinutes,
-    securityNote: "Never share this code with anyone \u2014 N\xEDt\xF2s\xED staff or riders will never ask for it.",
+    securityNote: "Never share this code with anyone - N\xEDt\xF2s\xED staff or riders will never ask for it.",
     footerNote: "If you did not create a N\xEDt\xF2s\xED account, you can safely ignore this message."
   });
   const text = `Hello ${params.fullName},
@@ -11398,7 +11454,7 @@ If you did not request a password reset, ignore this email.`;
   await dispatchOutboundEmail(
     {
       to: params.to,
-      subject: `Reset your N\xEDt\xF2s\xED password \u2014 ${params.code}`,
+      subject: `Reset your N\xEDt\xF2s\xED password - ${params.code}`,
       html,
       text,
       purpose: "PASSWORD_RESET",
@@ -11946,7 +12002,7 @@ authRouter.post(
     });
     res.json({
       ok: true,
-      message: "Your password has been updated. All previous sessions have been signed out \u2014 sign in with your new password."
+      message: "Your password has been updated. All previous sessions have been signed out - sign in with your new password."
     });
   })
 );
@@ -13142,7 +13198,20 @@ init_orderService();
 init_client();
 init_errorHandler();
 init_routingService();
+var LIVE_LOCATION_THRESHOLD_SECONDS = 20;
 var STALE_LOCATION_THRESHOLD_SECONDS = 90;
+function computeLocationFreshness(hasLocation, staleSeconds) {
+  if (!hasLocation || staleSeconds === null || !Number.isFinite(staleSeconds)) {
+    return "UNAVAILABLE";
+  }
+  if (staleSeconds <= LIVE_LOCATION_THRESHOLD_SECONDS) {
+    return "LIVE";
+  }
+  if (staleSeconds <= STALE_LOCATION_THRESHOLD_SECONDS) {
+    return "DELAYED";
+  }
+  return "STALE";
+}
 async function getAuthorizedOrderTracking(actor, orderId) {
   const db = getDb();
   const row = await db.queryOne(
@@ -13151,6 +13220,7 @@ async function getAuthorizedOrderTracking(actor, orderId) {
             b.address AS business_address, b.area AS business_area,
             b.latitude AS business_lat, b.longitude AS business_lng,
             o.fulfilment_method, o.delivery_area, o.delivery_address,
+            o.delivery_latitude, o.delivery_longitude,
             o.status, o.payment_status, o.updated_at,
             d.status AS delivery_status, d.updated_at AS delivery_updated_at,
             d.estimated_minutes, d.is_approaching_destination, d.rider_id,
@@ -13160,7 +13230,9 @@ async function getAuthorizedOrderTracking(actor, orderId) {
             rp.plate_number AS rider_plate_number,
             p.name AS partner_name, p.phone AS partner_phone,
             rll.latitude AS rider_lat, rll.longitude AS rider_lng,
-            rll.heading_degrees AS rider_heading, rll.recorded_at AS rider_recorded_at,
+            rll.accuracy_meters AS rider_accuracy_meters,
+            rll.heading_degrees AS rider_heading, rll.speed_mps AS rider_speed_mps,
+            rll.recorded_at AS rider_recorded_at,
             dc.status AS dispatch_cycle_status
      FROM orders o
      JOIN businesses b ON b.id = o.business_id
@@ -13186,7 +13258,12 @@ async function getAuthorizedOrderTracking(actor, orderId) {
   }
   const pickupLat = row.business_lat != null ? toNum(row.business_lat) : 7.771;
   const pickupLng = row.business_lng != null ? toNum(row.business_lng) : 4.556;
-  const dropoffPoint = resolveOsogboDestinationCoordinates(row.delivery_area, row.delivery_address);
+  const dropoffPoint = resolveAuthoritativeDropoffCoordinates({
+    deliveryLatitude: row.delivery_latitude != null ? toNum(row.delivery_latitude) : null,
+    deliveryLongitude: row.delivery_longitude != null ? toNum(row.delivery_longitude) : null,
+    area: row.delivery_area,
+    address: row.delivery_address
+  });
   const isCompletedOrTerminal = row.status === "DELIVERED" || row.delivery_status === "DELIVERED" || Boolean(row.completed_at);
   const isCancelled = ["CANCELLED", "REJECTED", "REFUND_PENDING", "REFUNDED"].includes(row.status);
   let operationalStage;
@@ -13240,9 +13317,11 @@ async function getAuthorizedOrderTracking(actor, orderId) {
   const canShareRiderCoords = !isCompletedOrTerminal && !isCancelled && Boolean(row.rider_id) && row.rider_lat != null && row.rider_lng != null;
   const recordedAtIso = toIsoOrNull(row.rider_recorded_at);
   const staleSeconds = recordedAtIso ? Math.max(0, Math.floor((Date.now() - new Date(recordedAtIso).getTime()) / 1e3)) : null;
-  const riderLocationIsStale = Boolean(
-    canShareRiderCoords && staleSeconds !== null && staleSeconds > STALE_LOCATION_THRESHOLD_SECONDS
+  const locationFreshness = computeLocationFreshness(
+    canShareRiderCoords,
+    canShareRiderCoords ? staleSeconds : null
   );
+  const riderLocationIsStale = locationFreshness === "STALE";
   const hasRiderIdentity = Boolean(row.rider_id || row.delivery_status && row.partner_name);
   const assignedRider = hasRiderIdentity ? {
     riderId: row.rider_id || "partner-dispatch",
@@ -13255,13 +13334,15 @@ async function getAuthorizedOrderTracking(actor, orderId) {
     location: canShareRiderCoords ? {
       latitude: toNum(row.rider_lat),
       longitude: toNum(row.rider_lng),
+      accuracyMeters: row.rider_accuracy_meters != null ? toNum(row.rider_accuracy_meters) : null,
       headingDegrees: row.rider_heading != null ? toNum(row.rider_heading) : null,
+      speedMps: row.rider_speed_mps != null ? toNum(row.rider_speed_mps) : null,
       recordedAt: recordedAtIso
     } : null
   } : null;
   let route = null;
-  let estimatedMinutes = row.estimated_minutes != null ? toInt(row.estimated_minutes) : null;
-  if (row.fulfilment_method === "DELIVERY" && !isCancelled) {
+  let estimatedMinutes = isCompletedOrTerminal || isCancelled ? null : row.estimated_minutes != null ? toInt(row.estimated_minutes) : null;
+  if (row.fulfilment_method === "DELIVERY" && !isCancelled && !isCompletedOrTerminal) {
     const headingToPickup = (operationalStage === "RIDER_ASSIGNED" || operationalStage === "RIDER_AT_PICKUP") && assignedRider?.location;
     if (headingToPickup && assignedRider?.location) {
       route = await estimateMotorcycleRoute({
@@ -13279,7 +13360,7 @@ async function getAuthorizedOrderTracking(actor, orderId) {
         toLng: dropoffPoint.longitude
       });
       estimatedMinutes = Math.max(1, Math.round(route.durationSeconds / 60));
-    } else if (!isCompletedOrTerminal) {
+    } else {
       route = await estimateMotorcycleRoute({
         fromLat: pickupLat,
         fromLng: pickupLng,
@@ -13306,6 +13387,7 @@ async function getAuthorizedOrderTracking(actor, orderId) {
     operationalSubtitle,
     estimatedMinutes,
     lastUpdatedAt: latestTimestamps[latestTimestamps.length - 1] || toIso(row.updated_at),
+    locationFreshness,
     riderLocationIsStale,
     riderLocationStaleSeconds: canShareRiderCoords ? staleSeconds : null,
     pickup: {
@@ -13320,7 +13402,8 @@ async function getAuthorizedOrderTracking(actor, orderId) {
       area: row.delivery_area,
       address: row.delivery_address,
       latitude: dropoffPoint.latitude,
-      longitude: dropoffPoint.longitude
+      longitude: dropoffPoint.longitude,
+      precision: dropoffPoint.precision
     },
     assignedRider,
     route
@@ -13352,6 +13435,8 @@ orderRouter.post(
         fulfilmentMethod: input.fulfilmentMethod,
         deliveryArea: input.deliveryArea,
         deliveryAddress: input.deliveryAddress,
+        deliveryLatitude: input.deliveryLatitude ?? null,
+        deliveryLongitude: input.deliveryLongitude ?? null,
         deliveryInstructions: input.deliveryInstructions,
         prescriptionReference: input.prescriptionReference,
         customerPhone: input.customerPhone,
@@ -14649,13 +14734,13 @@ async function processPayVesselWebhookEvent(params) {
       vaRow = await tx.queryOne(
         "SELECT * FROM virtual_accounts WHERE tracking_reference = $1 LIMIT 1 FOR UPDATE",
         [normalized.trackingReference]
-      );
+      ) ?? null;
     }
     if (!vaRow && normalized.accountNumber) {
       vaRow = await tx.queryOne(
         "SELECT * FROM virtual_accounts WHERE account_number = $1 LIMIT 1 FOR UPDATE",
         [normalized.accountNumber]
-      );
+      ) ?? null;
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     if (!vaRow) {
@@ -14759,9 +14844,9 @@ async function processPayVesselWebhookEvent(params) {
     let finalFundingStatus = "SETTLED";
     if (va.accountType === "DYNAMIC") {
       const pendingIntent = await tx.queryOne(
-        `SELECT id, expected_amount_kobo
+        `SELECT id, expected_amount_kobo, received_amount_kobo, settlement_amount_kobo, fee_kobo
          FROM wallet_funding_intents
-         WHERE virtual_account_id = $1 AND status = 'PENDING'
+         WHERE virtual_account_id = $1 AND status IN ('PENDING', 'PARTIAL_PAID')
          LIMIT 1
          FOR UPDATE`,
         [va.id]
@@ -14769,21 +14854,25 @@ async function processPayVesselWebhookEvent(params) {
       if (pendingIntent) {
         fundingIntentId = pendingIntent.id;
         const expected = toInt(pendingIntent.expected_amount_kobo);
-        if (normalized.amountKobo < expected) finalFundingStatus = "PARTIAL_PAID";
-        else if (normalized.amountKobo > expected) finalFundingStatus = "OVERPAID";
+        const totalReceived = toInt(pendingIntent.received_amount_kobo) + normalized.amountKobo;
+        const totalSettlement = toInt(pendingIntent.settlement_amount_kobo) + normalized.settlementAmountKobo;
+        const totalFee = toInt(pendingIntent.fee_kobo) + normalized.feeKobo;
+        if (totalReceived < expected) finalFundingStatus = "PARTIAL_PAID";
+        else if (totalReceived > expected) finalFundingStatus = "OVERPAID";
+        else finalFundingStatus = "SETTLED";
         await tx.execute(
           `UPDATE wallet_funding_intents
            SET received_amount_kobo = $1,
                settlement_amount_kobo = $2,
                fee_kobo = $3,
                status = $4,
-               settled_at = $5,
+               settled_at = CASE WHEN $4 = 'PARTIAL_PAID' THEN settled_at ELSE $5 END,
                updated_at = $5
            WHERE id = $6`,
           [
-            normalized.amountKobo,
-            normalized.settlementAmountKobo,
-            normalized.feeKobo,
+            totalReceived,
+            totalSettlement,
+            totalFee,
             finalFundingStatus,
             nowIso,
             fundingIntentId
@@ -14812,10 +14901,12 @@ async function processPayVesselWebhookEvent(params) {
           ]
         );
       }
-      await tx.execute(
-        "UPDATE virtual_accounts SET status = 'USED', updated_at = $1 WHERE id = $2",
-        [nowIso, va.id]
-      );
+      if (finalFundingStatus !== "PARTIAL_PAID") {
+        await tx.execute(
+          "UPDATE virtual_accounts SET status = 'USED', updated_at = $1 WHERE id = $2",
+          [nowIso, va.id]
+        );
+      }
     } else {
       fundingIntentId = `wfi-${crypto26.randomUUID()}`;
       await tx.execute(
@@ -17083,6 +17174,7 @@ async function adminResolveWalletAdjustmentRequest(actor, adjustmentId, input, r
         feeKobo: 0,
         netAmountKobo: amt,
         direction: reqRow.direction,
+        allowFrozenCredit: reqRow.direction === "CREDIT",
         narration: `Admin dual-approved ${reqRow.direction.toLowerCase()}: ${reqRow.reason}`,
         metadata: {
           adjustmentId,
@@ -17629,21 +17721,21 @@ var OSOGBO_AREA_PAGES = [
 var PUBLIC_STATIC_PAGE_SEO = {
   "/": {
     path: "/",
-    title: "N\xEDt\xF2s\xED \u2014 Verified Pharmacies, Food & Local Delivery in Osogbo",
+    title: "N\xEDt\xF2s\xED - Verified Pharmacies, Food & Local Delivery in Osogbo",
     description: "Discover verified pharmacies, fresh local kitchens, and neighbourhood merchants across Osogbo. Confirm medicine availability safely, order meals online, and track riders live.",
     h1: "Find what you need in Osogbo, verified and delivered.",
     eyebrow: "Osogbo Local Discovery & Dispatch"
   },
   "/pharmacies": {
     path: "/pharmacies",
-    title: "Verified Pharmacies in Osogbo \u2014 Stock Checks & Eligible Delivery | N\xEDt\xF2s\xED",
+    title: "Verified Pharmacies in Osogbo - Stock Checks & Eligible Delivery | N\xEDt\xF2s\xED",
     description: "Browse PCN-checked pharmacies across Oke-Fia, Olaiya, and wider Osogbo. Confirm medicine availability with licensed pharmacists and order eligible wellness essentials.",
     h1: "Verified pharmacies across Osogbo",
     eyebrow: "Healthcare & Pharmacy Directory"
   },
   "/restaurants": {
     path: "/restaurants",
-    title: "Osogbo Restaurants & Local Kitchens \u2014 Order Online | N\xEDt\xF2s\xED",
+    title: "Osogbo Restaurants & Local Kitchens - Order Online | N\xEDt\xF2s\xED",
     description: "Order fresh Jollof, pounded yam, suya, Ofada rice, and local drinks from verified Osogbo kitchens with transparent pricing and live rider tracking.",
     h1: "Curated kitchens and local food in Osogbo",
     eyebrow: "Restaurants & Fresh Kitchens"
@@ -17657,14 +17749,14 @@ var PUBLIC_STATIC_PAGE_SEO = {
   },
   "/osogbo/food-delivery": {
     path: "/osogbo/food-delivery",
-    title: "Food Delivery in Osogbo \u2014 Order Meals Online from Local Kitchens | N\xEDt\xF2s\xED",
+    title: "Food Delivery in Osogbo - Order Meals Online from Local Kitchens | N\xEDt\xF2s\xED",
     description: "Order hot local meals, swallows, grilled suya, and drinks across Oke-Fia, Olaiya, Dada Estate, Alekuwodo, and Lameco in Osogbo with Paystack and Flutterwave.",
     h1: "Food delivery across Osogbo neighbourhoods",
     eyebrow: "Osogbo Food Delivery"
   },
   "/osogbo/pharmacy-delivery": {
     path: "/osogbo/pharmacy-delivery",
-    title: "Pharmacy Availability & Delivery in Osogbo \u2014 Verified Dispensaries | N\xEDt\xF2s\xED",
+    title: "Pharmacy Availability & Delivery in Osogbo - Verified Dispensaries | N\xEDt\xF2s\xED",
     description: "Check stock with verified Osogbo pharmacies, order eligible over-the-counter essentials, and coordinate safe prescription collection or local delivery on N\xEDt\xF2s\xED.",
     h1: "Verified pharmacy access & stock checks in Osogbo",
     eyebrow: "Osogbo Pharmacy Network"
@@ -17678,21 +17770,21 @@ var PUBLIC_STATIC_PAGE_SEO = {
   },
   "/about": {
     path: "/about",
-    title: "About N\xEDt\xF2s\xED \u2014 Neighbourhood Commerce & Pharmacy Verification in Osogbo",
+    title: "About N\xEDt\xF2s\xED - Neighbourhood Commerce & Pharmacy Verification in Osogbo",
     description: "Learn how N\xEDt\xF2s\xED connects households in Osogbo, Osun State with verified community pharmacies, local kitchens, and structured rider dispatch.",
     h1: "About N\xEDt\xF2s\xED",
     eyebrow: "Our Mission in Osogbo"
   },
   "/contact": {
     path: "/contact",
-    title: "Contact N\xEDt\xF2s\xED Osogbo \u2014 Customer Support & Merchant Onboarding",
+    title: "Contact N\xEDt\xF2s\xED Osogbo - Customer Support & Merchant Onboarding",
     description: "Reach N\xEDt\xF2s\xED customer support, dispatch operations at our Oke-Fia hub in Osogbo, or register your verified pharmacy or restaurant.",
     h1: "Contact N\xEDt\xF2s\xED Osogbo",
     eyebrow: "Support & Operations Hub"
   },
   "/help": {
     path: "/help",
-    title: "Help & Ordering Guide \u2014 Delivery, Pharmacy Enquiries & USSD | N\xEDt\xF2s\xED",
+    title: "Help & Ordering Guide - Delivery, Pharmacy Enquiries & USSD | N\xEDt\xF2s\xED",
     description: "Step-by-step guidance on placing food orders, submitting pharmacy stock enquiries, paying via Paystack, Flutterwave, or USSD, and tracking Osogbo riders.",
     h1: "How ordering & pharmacy checks work on N\xEDt\xF2s\xED",
     eyebrow: "Customer Help Centre"
@@ -17726,7 +17818,7 @@ function buildCanonicalUrl(origin, path4) {
 function isNoindexPath(pathname) {
   const clean = pathname.split("?")[0].toLowerCase();
   if (clean === "/search") return true;
-  return clean.startsWith("/login") || clean.startsWith("/register") || clean.startsWith("/merchant-verify") || clean.startsWith("/account") || clean.startsWith("/wallet") || clean.startsWith("/merchant") || clean.startsWith("/admin") || clean.startsWith("/dispatch") || clean.startsWith("/api");
+  return clean.startsWith("/login") || clean.startsWith("/register") || clean.startsWith("/merchant-verify") || clean.startsWith("/account") || clean.startsWith("/wallet") || clean.startsWith("/track") || clean.startsWith("/merchant") || clean.startsWith("/admin") || clean.startsWith("/dispatch") || clean.startsWith("/architecture") || clean.startsWith("/api");
 }
 function findOsogboAreaBySlug(areaSlug) {
   const target = areaSlug.trim().toLowerCase();
@@ -18055,7 +18147,7 @@ function renderBusinessSummaryListHtml(businesses) {
     return "<p>No verified merchants matched right now. Explore all Osogbo categories on N\xEDt\xF2s\xED.</p>";
   }
   return `<ul>${businesses.slice(0, 12).map(
-    (b) => `<li><a href="/business/${encodeURIComponent(b.slug)}">${escapeHtml2(b.name)}</a> \u2014 ${escapeHtml2(b.categoryLabel)} in ${escapeHtml2(b.area)}, Osogbo (${escapeHtml2(b.address)})</li>`
+    (b) => `<li><a href="/business/${encodeURIComponent(b.slug)}">${escapeHtml2(b.name)}</a> - ${escapeHtml2(b.categoryLabel)} in ${escapeHtml2(b.area)}, Osogbo (${escapeHtml2(b.address)})</li>`
   ).join("")}</ul>`;
 }
 function renderFooterLinksHtml() {
@@ -18080,10 +18172,14 @@ async function resolveSeoPagePayload(pathname, canonicalOrigin) {
       ["/register", "Create a Customer Account | N\xEDt\xF2s\xED", "Create your N\xEDt\xF2s\xED customer account for Osogbo food delivery and pharmacy stock enquiries."],
       ["/register-merchant", "List Your Osogbo Business | N\xEDt\xF2s\xED", "Register your Osogbo pharmacy, restaurant, or local business for N\xEDt\xF2s\xED verification."],
       ["/merchant-verify", "Merchant Verification Submission | N\xEDt\xF2s\xED", "Submit physical business photos and PCN credentials for Osogbo verification."],
+      ["/merchant/verify", "Merchant Verification Submission | N\xEDt\xF2s\xED", "Submit physical business photos and PCN credentials for Osogbo verification."],
       ["/account", "My Account & Order History | N\xEDt\xF2s\xED", "Manage your N\xEDt\xF2s\xED orders, live rider tracking, and pharmacy enquiries."],
+      ["/wallet", "N\xEDt\xF2s\xED Wallet & Bank Transfers | N\xEDt\xF2s\xED", "Manage prepaid N\xEDt\xF2s\xED Wallet balances, PayVessel virtual accounts, and order payments."],
+      ["/track", "Live Order & Rider Tracking | N\xEDt\xF2s\xED", "Follow your assigned N\xEDt\xF2s\xED dispatch rider live on an interactive Osogbo map."],
       ["/merchant", "Merchant Operations Portal | N\xEDt\xF2s\xED", "Manage incoming Osogbo orders, menu items, and pharmacy stock confirmations."],
       ["/admin", "N\xEDt\xF2s\xED Operations Console", "Internal moderation, verification, and dispatch oversight."],
-      ["/dispatch", "N\xEDt\xF2s\xED Dispatch Console", "Live Osogbo rider dispatch management."]
+      ["/dispatch", "N\xEDt\xF2s\xED Dispatch Console", "Live Osogbo rider dispatch management."],
+      ["/architecture", "System Architecture | N\xEDt\xF2s\xED", "N\xEDt\xF2s\xED platform engineering architecture overview."]
     ];
     const matched = titleMap.find(([prefix]) => cleanPath === prefix || cleanPath.startsWith(`${prefix}/`));
     return {
@@ -18195,9 +18291,9 @@ async function resolveSeoPagePayload(pathname, canonicalOrigin) {
     const isVerified = business.verificationStatus === "VERIFIED";
     const canonicalBizPath = `/business/${encodeURIComponent(business.slug)}`;
     const typeLabel = business.type === "PHARMACY" ? "Verified Pharmacy" : business.type === "RESTAURANT" ? "Restaurant & Kitchen" : "Local Business";
-    const title = `${business.name} \u2014 ${typeLabel} in ${business.area}, Osogbo | N\xEDt\xF2s\xED`;
+    const title = `${business.name} - ${typeLabel} in ${business.area}, Osogbo | N\xEDt\xF2s\xED`;
     const description = business.description?.trim() || `${business.name} in ${business.area}, Osogbo (${business.address}). View verified opening hours, products, and local delivery options on N\xEDt\xF2s\xED.`;
-    const itemsSummaryHtml = business.type === "RESTAURANT" ? `<ul>${menuItems.map((m) => `<li>${escapeHtml2(m.name)} \u2014 \u20A6${(m.priceKobo / 100).toLocaleString()}</li>`).join("")}</ul>` : `<ul>${pharmacyProducts.filter((p) => p.listingStatus === "ACTIVE").map((p) => `<li>${escapeHtml2(p.name)} (${escapeHtml2(p.strengthOrPack)})</li>`).join("")}</ul>`;
+    const itemsSummaryHtml = business.type === "RESTAURANT" ? `<ul>${menuItems.map((m) => `<li>${escapeHtml2(m.name)} - \u20A6${(m.priceKobo / 100).toLocaleString()}</li>`).join("")}</ul>` : `<ul>${pharmacyProducts.filter((p) => p.listingStatus === "ACTIVE").map((p) => `<li>${escapeHtml2(p.name)} (${escapeHtml2(p.strengthOrPack)})</li>`).join("")}</ul>`;
     return {
       statusCode: 200,
       title,
@@ -18359,7 +18455,7 @@ async function resolveSeoPagePayload(pathname, canonicalOrigin) {
       ssrBodyHtml: `<main>
         <h1>${escapeHtml2(meta.h1)}</h1>
         <p>${escapeHtml2(meta.description)}</p>
-        <ul>${articles.map((a) => `<li><a href="/guides/${encodeURIComponent(a.slug)}">${escapeHtml2(a.title)}</a> \u2014 ${escapeHtml2(a.excerpt)}</li>`).join("")}</ul>
+        <ul>${articles.map((a) => `<li><a href="/guides/${encodeURIComponent(a.slug)}">${escapeHtml2(a.title)}</a> - ${escapeHtml2(a.excerpt)}</li>`).join("")}</ul>
         ${renderFooterLinksHtml()}
       </main>`
     };

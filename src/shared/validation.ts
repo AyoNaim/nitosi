@@ -84,30 +84,58 @@ export const respondEnquirySchema = z.object({
   pharmacistNote: z.string().trim().min(2, 'Add a short confirmation note').max(400),
 });
 
-export const createOrderSchema = z.object({
-  businessId: entityIdSchema,
-  orderCategory: z.enum(['PHARMACY', 'RESTAURANT']).optional(),
-  fulfilmentMethod: z.enum(['DELIVERY', 'COLLECTION']),
-  deliveryArea: z.string().trim().min(2).max(60),
-  deliveryAddress: z.string().trim().min(4, 'Enter your delivery address or collection note').max(240),
-  deliveryInstructions: z.string().trim().max(240).optional().default(''),
-  prescriptionReference: z.string().trim().max(160).optional().default(''),
-  customerPhone: z.string().trim().min(10, 'Enter a valid Nigerian phone number').max(20).optional(),
-  idempotencyKey: z.string().trim().min(8).max(100).optional(),
-  intentId: optionalEntityIdSchema,
-  paymentProvider: z.enum(['FLUTTERWAVE', 'PAYSTACK', 'WALLET']).default('FLUTTERWAVE'),
-  items: z
-    .array(
-      z.object({
-        menuItemId: optionalEntityIdSchema,
-        pharmacyProductId: optionalEntityIdSchema,
-        quantity: z.number().int().min(1).max(25),
-      }).refine((item) => Boolean(item.menuItemId || item.pharmacyProductId), {
-        message: 'Each order item must reference a menu item or pharmacy product',
-      }),
-    )
-    .min(1, 'Add at least one item to your order'),
-});
+export const createOrderSchema = z
+  .object({
+    businessId: entityIdSchema,
+    orderCategory: z.enum(['PHARMACY', 'RESTAURANT']).optional(),
+    fulfilmentMethod: z.enum(['DELIVERY', 'COLLECTION']),
+    deliveryArea: z.string().trim().min(2).max(60),
+    deliveryAddress: z.string().trim().min(4, 'Enter your delivery address or collection note').max(240),
+    deliveryLatitude: z.number().finite().min(-90).max(90).nullable().optional(),
+    deliveryLongitude: z.number().finite().min(-180).max(180).nullable().optional(),
+    deliveryInstructions: z.string().trim().max(240).optional().default(''),
+    prescriptionReference: z.string().trim().max(160).optional().default(''),
+    customerPhone: z.string().trim().min(10, 'Enter a valid Nigerian phone number').max(20).optional(),
+    idempotencyKey: z.string().trim().min(8).max(100).optional(),
+    intentId: optionalEntityIdSchema,
+    paymentProvider: z.enum(['FLUTTERWAVE', 'PAYSTACK', 'WALLET']).default('FLUTTERWAVE'),
+    items: z
+      .array(
+        z
+          .object({
+            menuItemId: optionalEntityIdSchema,
+            pharmacyProductId: optionalEntityIdSchema,
+            quantity: z.number().int().min(1).max(25),
+          })
+          .refine((item) => Boolean(item.menuItemId || item.pharmacyProductId), {
+            message: 'Each order item must reference a menu item or pharmacy product',
+          }),
+      )
+      .min(1, 'Add at least one item to your order'),
+  })
+  .superRefine((val, ctx) => {
+    const hasLat = typeof val.deliveryLatitude === 'number';
+    const hasLng = typeof val.deliveryLongitude === 'number';
+    if (hasLat !== hasLng) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: hasLat ? ['deliveryLongitude'] : ['deliveryLatitude'],
+        message: 'Both deliveryLatitude and deliveryLongitude must be provided together',
+      });
+      return;
+    }
+    if (hasLat && hasLng) {
+      const lat = val.deliveryLatitude as number;
+      const lng = val.deliveryLongitude as number;
+      if (Math.abs(lat) < 0.01 && Math.abs(lng) < 0.01) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['deliveryLatitude'],
+          message: 'Delivery coordinates cannot be Null Island (0, 0)',
+        });
+      }
+    }
+  });
 
 export const updateOrderStatusSchema = z.object({
   nextStatus: z.enum([

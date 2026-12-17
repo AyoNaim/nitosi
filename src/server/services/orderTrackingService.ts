@@ -3,15 +3,33 @@ import type {
   DeliveryStatus,
   FulfilmentMethod,
   LiveOrderTrackingData,
+  LocationFreshness,
   OrderCategory,
   OrderStatus,
   PaymentStatus,
 } from '../../shared/types';
 import { getDb, toIso, toIsoOrNull, toNum, toInt } from '../db/client';
 import { ForbiddenError, NotFoundError } from '../middleware/errorHandler';
-import { estimateMotorcycleRoute, resolveOsogboDestinationCoordinates } from './routingService';
+import { estimateMotorcycleRoute, resolveAuthoritativeDropoffCoordinates } from './routingService';
 
+const LIVE_LOCATION_THRESHOLD_SECONDS = 20;
 const STALE_LOCATION_THRESHOLD_SECONDS = 90;
+
+export function computeLocationFreshness(
+  hasLocation: boolean,
+  staleSeconds: number | null,
+): LocationFreshness {
+  if (!hasLocation || staleSeconds === null || !Number.isFinite(staleSeconds)) {
+    return 'UNAVAILABLE';
+  }
+  if (staleSeconds <= LIVE_LOCATION_THRESHOLD_SECONDS) {
+    return 'LIVE';
+  }
+  if (staleSeconds <= STALE_LOCATION_THRESHOLD_SECONDS) {
+    return 'DELAYED';
+  }
+  return 'STALE';
+}
 
 export async function getAuthorizedOrderTracking(
   actor: AuthUser,
@@ -35,6 +53,8 @@ export async function getAuthorizedOrderTracking(
     fulfilment_method: FulfilmentMethod;
     delivery_area: string;
     delivery_address: string;
+    delivery_latitude: number | null;
+    delivery_longitude: number | null;
     status: OrderStatus;
     payment_status: PaymentStatus;
     updated_at: string;
@@ -56,7 +76,9 @@ export async function getAuthorizedOrderTracking(
     partner_phone: string | null;
     rider_lat: number | null;
     rider_lng: number | null;
+    rider_accuracy_meters: number | null;
     rider_heading: number | null;
+    rider_speed_mps: number | null;
     rider_recorded_at: string | null;
     dispatch_cycle_status: string | null;
   }>(
@@ -65,6 +87,7 @@ export async function getAuthorizedOrderTracking(
             b.address AS business_address, b.area AS business_area,
             b.latitude AS business_lat, b.longitude AS business_lng,
             o.fulfilment_method, o.delivery_area, o.delivery_address,
+            o.delivery_latitude, o.delivery_longitude,
             o.status, o.payment_status, o.updated_at,
             d.status AS delivery_status, d.updated_at AS delivery_updated_at,
             d.estimated_minutes, d.is_approaching_destination, d.rider_id,
@@ -74,7 +97,9 @@ export async function getAuthorizedOrderTracking(
             rp.plate_number AS rider_plate_number,
             p.name AS partner_name, p.phone AS partner_phone,
             rll.latitude AS rider_lat, rll.longitude AS rider_lng,
-            rll.heading_degrees AS rider_heading, rll.recorded_at AS rider_recorded_at,
+            rll.accuracy_meters AS rider_accuracy_meters,
+            rll.heading_degrees AS rider_heading, rll.speed_mps AS rider_speed_mps,
+            rll.recorded_at AS rider_recorded_at,
             dc.status AS dispatch_cycle_status
      FROM orders o
      JOIN businesses b ON b.id = o.business_id
@@ -107,7 +132,12 @@ export async function getAuthorizedOrderTracking(
 
   const pickupLat = row.business_lat != null ? toNum(row.business_lat) : 7.771;
   const pickupLng = row.business_lng != null ? toNum(row.business_lng) : 4.556;
-  const dropoffPoint = resolveOsogboDestinationCoordinates(row.delivery_area, row.delivery_address);
+  const dropoffPoint = resolveAuthoritativeDropoffCoordinates({
+    deliveryLatitude: row.delivery_latitude != null ? toNum(row.delivery_latitude) : null,
+    deliveryLongitude: row.delivery_longitude != null ? toNum(row.delivery_longitude) : null,
+    area: row.delivery_area,
+    address: row.delivery_address,
+  });
 
   const isCompletedOrTerminal =
     row.status === 'DELIVERED' ||
@@ -190,9 +220,11 @@ export async function getAuthorizedOrderTracking(
   const staleSeconds = recordedAtIso
     ? Math.max(0, Math.floor((Date.now() - new Date(recordedAtIso).getTime()) / 1000))
     : null;
-  const riderLocationIsStale = Boolean(
-    canShareRiderCoords && staleSeconds !== null && staleSeconds > STALE_LOCATION_THRESHOLD_SECONDS,
+  const locationFreshness = computeLocationFreshness(
+    canShareRiderCoords,
+    canShareRiderCoords ? staleSeconds : null,
   );
+  const riderLocationIsStale = locationFreshness === 'STALE';
 
   const hasRiderIdentity = Boolean(row.rider_id || (row.delivery_status && row.partner_name));
   const assignedRider: LiveOrderTrackingData['assignedRider'] = hasRiderIdentity
@@ -208,7 +240,9 @@ export async function getAuthorizedOrderTracking(
           ? {
               latitude: toNum(row.rider_lat),
               longitude: toNum(row.rider_lng),
+              accuracyMeters: row.rider_accuracy_meters != null ? toNum(row.rider_accuracy_meters) : null,
               headingDegrees: row.rider_heading != null ? toNum(row.rider_heading) : null,
+              speedMps: row.rider_speed_mps != null ? toNum(row.rider_speed_mps) : null,
               recordedAt: recordedAtIso,
             }
           : null,
@@ -218,9 +252,13 @@ export async function getAuthorizedOrderTracking(
   // Compute road route when active DELIVERY has either rider -> pickup/dropoff or pickup -> dropoff
   let route: LiveOrderTrackingData['route'] = null;
   let estimatedMinutes: number | null =
-    row.estimated_minutes != null ? toInt(row.estimated_minutes) : null;
+    isCompletedOrTerminal || isCancelled
+      ? null
+      : row.estimated_minutes != null
+        ? toInt(row.estimated_minutes)
+        : null;
 
-  if (row.fulfilment_method === 'DELIVERY' && !isCancelled) {
+  if (row.fulfilment_method === 'DELIVERY' && !isCancelled && !isCompletedOrTerminal) {
     const headingToPickup =
       (operationalStage === 'RIDER_ASSIGNED' || operationalStage === 'RIDER_AT_PICKUP') &&
       assignedRider?.location;
@@ -246,7 +284,7 @@ export async function getAuthorizedOrderTracking(
         toLng: dropoffPoint.longitude,
       });
       estimatedMinutes = Math.max(1, Math.round(route.durationSeconds / 60));
-    } else if (!isCompletedOrTerminal) {
+    } else {
       route = await estimateMotorcycleRoute({
         fromLat: pickupLat,
         fromLng: pickupLng,
@@ -277,6 +315,7 @@ export async function getAuthorizedOrderTracking(
     operationalSubtitle,
     estimatedMinutes,
     lastUpdatedAt: latestTimestamps[latestTimestamps.length - 1] || toIso(row.updated_at),
+    locationFreshness,
     riderLocationIsStale,
     riderLocationStaleSeconds: canShareRiderCoords ? staleSeconds : null,
     pickup: {
@@ -292,6 +331,7 @@ export async function getAuthorizedOrderTracking(
       address: row.delivery_address,
       latitude: dropoffPoint.latitude,
       longitude: dropoffPoint.longitude,
+      precision: dropoffPoint.precision,
     },
     assignedRider,
     route,

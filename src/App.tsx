@@ -47,6 +47,11 @@ const CustomerAccountView = lazy(() =>
     default: m.CustomerAccountView,
   })),
 );
+const LiveTrackOrderView = lazy(() =>
+  import('./client/components/customer/LiveTrackOrderView').then((m) => ({
+    default: m.LiveTrackOrderView,
+  })),
+);
 const MerchantPortalView = lazy(() =>
   import('./client/components/merchant/MerchantPortalView').then((m) => ({
     default: m.MerchantPortalView,
@@ -92,6 +97,7 @@ export const queryClient = new QueryClient({
 const AUTH_SENSITIVE_ROUTES = new Set<AppRoute>([
   'account',
   'wallet',
+  'track-order',
   'merchant',
   'merchant-verify',
   'admin',
@@ -159,6 +165,8 @@ function routeToPath(route: AppRoute, slug?: string | null): string {
       return '/account';
     case 'wallet':
       return '/wallet';
+    case 'track-order':
+      return slug ? `/track/${encodeURIComponent(slug)}` : '/account';
     case 'merchant':
       return '/merchant';
     case 'merchant-verify':
@@ -225,6 +233,10 @@ function parseLocationToRoute(
   if (normalized.startsWith('/guides/')) {
     const slug = decodeURIComponent(normalized.slice('/guides/'.length));
     if (slug) return { route: 'guide-detail', slug };
+  }
+  if (normalized.startsWith('/track/')) {
+    const orderId = decodeURIComponent(normalized.slice('/track/'.length));
+    if (orderId) return { route: 'track-order', slug: orderId };
   }
 
   switch (normalized) {
@@ -309,6 +321,10 @@ function ShellRouteHead({ route }: { route: AppRoute }) {
         wallet: {
           title: 'Nítòsí Wallet & Bank Transfers | Nítòsí',
           description: 'Manage prepaid Nítòsí Wallet balances, PayVessel virtual accounts, and order payments.',
+        },
+        'track-order': {
+          title: 'Live Order & Rider Tracking | Nítòsí',
+          description: 'Follow your assigned Nítòsí dispatch rider live on an interactive Osogbo map.',
         },
         merchant: {
           title: 'Merchant Operations Portal | Nítòsí',
@@ -970,6 +986,16 @@ function AppShell() {
                 onOpenAuth={openAuth}
                 onSelectBusiness={(slug) => openBusinessDetail(slug)}
                 onNavigateDashboard={() => user && navigate(getDashboardRouteForUser(user))}
+                onTrackOrder={(orderId) => navigate('track-order', { slug: orderId })}
+              />
+            )}
+
+            {route === 'track-order' && selectedSlug && (
+              <LiveTrackOrderView
+                orderId={selectedSlug}
+                onBackToOrders={() => navigate('account')}
+                onOpenAuth={openAuth}
+                onSelectBusiness={(slug) => openBusinessDetail(slug)}
               />
             )}
 
@@ -1056,6 +1082,10 @@ function AppShell() {
       <CartDrawer
         onRequireAuth={() => openAuth('login')}
         onNavigateWallet={() => navigate('wallet')}
+        onTrackOrder={(orderId) => {
+          queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+          navigate('track-order', { slug: orderId });
+        }}
         onOrderCompleted={() => {
           queryClient.invalidateQueries({ queryKey: ['my-orders'] });
           navigate('account');

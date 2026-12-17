@@ -159,7 +159,10 @@ describe('Nítòsí SEO, Sitemap, Robots, Canonical & Editorial Publishing', () 
       '/register',
       '/register-merchant',
       '/account',
+      '/wallet',
+      '/track/test-order-123',
       '/merchant',
+      '/merchant/verify',
       '/admin',
     ];
 

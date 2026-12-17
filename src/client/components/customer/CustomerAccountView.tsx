@@ -48,6 +48,7 @@ interface CustomerAccountViewProps {
   onOpenAuth: (tab?: 'login' | 'register' | 'merchant') => void;
   onSelectBusiness: (slug: string) => void;
   onNavigateDashboard?: () => void;
+  onTrackOrder?: (orderId: string) => void;
   initialTab?: 'orders' | 'wallet' | 'enquiries' | 'profile' | 'support';
 }
 
@@ -55,6 +56,7 @@ export function CustomerAccountView({
   onOpenAuth,
   onSelectBusiness,
   onNavigateDashboard,
+  onTrackOrder,
   initialTab = 'orders',
 }: CustomerAccountViewProps) {
   const user = useAuthStore((s) => s.user);
@@ -718,7 +720,10 @@ export function CustomerAccountView({
 
                     {/* Live Interactive MapLibre Rider & Dispatch Tracking */}
                     {ord.fulfilmentMethod === 'DELIVERY' && ord.paymentStatus === 'PAID' && (
-                      <LiveOrderTrackingPanel order={ord} />
+                      <LiveOrderTrackingPanel
+                        order={ord}
+                        onOpenFullMap={onTrackOrder ? () => onTrackOrder(ord.id) : undefined}
+                      />
                     )}
 
                     {/* Prescription Verification Notice */}
